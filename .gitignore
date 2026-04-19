@@ -1,0 +1,35 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+
+.env
+.venv
+env/
+venv/
+
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+htmlcov/
+.coverage
+
+*.log
+.DS_Store
+Thumbs.db
+
+# Techne runtime artifacts (project-local)
+.techne/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+SYSTEM_DESIGN_DOCUMENT.md
