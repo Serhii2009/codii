@@ -6,12 +6,12 @@ from datetime import datetime, timezone
 
 import pytest
 
-from techne.connection.base import Done, TextChunk, ToolCall
-from techne.probe.tool_call import _detect_format, probe_tool_call
-from techne.probe.context_window import probe_context_window
-from techne.probe.reasoning import probe_reasoning
-from techne.probe.structured import probe_structured_output, _score_response
-from techne.probe.runner import compute_tier, detect_family
+from codii.connection.base import Done, TextChunk, ToolCall
+from codii.probe.tool_call import _detect_format, probe_tool_call
+from codii.probe.context_window import probe_context_window
+from codii.probe.reasoning import probe_reasoning
+from codii.probe.structured import probe_structured_output, _score_response
+from codii.probe.runner import compute_tier, detect_family
 from tests.conftest import MockAdapter
 
 
@@ -96,10 +96,10 @@ async def test_probe_tool_call_ambiguous(mock_adapter: MockAdapter):
 async def test_probe_context_window_25_50_pass_90_fail(mock_adapter: MockAdapter):
     """25% and 50% pass, 90% fails → effective = 50% of target."""
     # We need to know the needle before probing. We'll monkeypatch the random generation.
-    import techne.probe.context_window as cw_module
+    import codii.probe.context_window as cw_module
     original_needle = cw_module._generate_needle
 
-    fixed_needle = "TECHNE_ABCDEF_1234"
+    fixed_needle = "CODII_ABCDEF_1234"
     cw_module._generate_needle = lambda: fixed_needle  # type: ignore
 
     try:
@@ -119,17 +119,17 @@ async def test_probe_context_window_25_50_pass_90_fail(mock_adapter: MockAdapter
 
 
 async def test_probe_context_window_all_fail(mock_adapter: MockAdapter):
-    """All depths fail → effective context = 0."""
-    import techne.probe.context_window as cw_module
-    fixed_needle = "TECHNE_XXXXXX_9999"
+    """All depths fail → effective context falls back to 75% of claimed."""
+    import codii.probe.context_window as cw_module
+    fixed_needle = "CODII_XXXXXX_9999"
     cw_module._generate_needle = lambda: fixed_needle  # type: ignore
     try:
         for _ in range(3):
             mock_adapter.queue_text("I don't see any identifier.")
         result = await probe_context_window(mock_adapter, claimed_context_tokens=8000)
-        assert result.effective_context_tokens == 0
+        assert result.effective_context_tokens == int(8000 * 0.75)
     finally:
-        cw_module._generate_needle = lambda: "TECHNE_RESTORE_0000"
+        cw_module._generate_needle = lambda: "CODII_RESTORE_0000"
 
 
 # ── Probe 3: reasoning ────────────────────────────────────────────────────────
@@ -165,22 +165,22 @@ async def test_probe_reasoning_not_supported(mock_adapter: MockAdapter):
 # ── Probe 4: structured output ────────────────────────────────────────────────
 
 def test_score_response_valid():
-    text = '{"name": "Techne", "score": 8, "tags": ["fast", "local"]}'
+    text = '{"name": "codii", "score": 8, "tags": ["fast", "local"]}'
     assert _score_response(text) is True
 
 
 def test_score_response_with_fences():
-    text = '```json\n{"name": "Techne", "score": 8, "tags": ["fast", "local"]}\n```'
+    text = '```json\n{"name": "codii", "score": 8, "tags": ["fast", "local"]}\n```'
     assert _score_response(text) is True
 
 
 def test_score_response_missing_field():
-    text = '{"name": "Techne", "score": 8}'
+    text = '{"name": "codii", "score": 8}'
     assert _score_response(text) is False
 
 
 def test_score_response_wrong_type():
-    text = '{"name": "Techne", "score": "eight", "tags": ["a", "b"]}'
+    text = '{"name": "codii", "score": "eight", "tags": ["a", "b"]}'
     assert _score_response(text) is False
 
 
@@ -189,7 +189,7 @@ def test_score_response_invalid_json():
 
 
 async def test_probe_structured_output_4_of_5(mock_adapter: MockAdapter):
-    good = '{"name": "Techne", "score": 7, "tags": ["agentic", "local"]}'
+    good = '{"name": "codii", "score": 7, "tags": ["agentic", "local"]}'
     bad = "Sorry, here is the JSON: it's complex."
     for i in range(5):
         mock_adapter.queue_text(good if i < 4 else bad)
@@ -199,7 +199,7 @@ async def test_probe_structured_output_4_of_5(mock_adapter: MockAdapter):
 
 
 async def test_probe_structured_output_perfect(mock_adapter: MockAdapter):
-    good = '{"name": "Techne", "score": 9, "tags": ["open", "source"]}'
+    good = '{"name": "codii", "score": 9, "tags": ["open", "source"]}'
     for _ in range(5):
         mock_adapter.queue_text(good)
     result = await probe_structured_output(mock_adapter, n=5)

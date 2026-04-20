@@ -9,12 +9,12 @@ import httpx
 import pytest
 import respx
 
-from techne.connection.base import Done, TextChunk, ToolCall, collect_response, RequestMessage
-from techne.connection.ollama import OllamaAdapter
-from techne.connection.lmstudio import LMStudioAdapter
-from techne.connection.vllm import VllmAdapter
-from techne.connection.openai_compat import GenericOpenAIAdapter
-from techne.errors import ConnectionError as TechneConnectionError
+from codii.connection.base import Done, TextChunk, ToolCall, collect_response, RequestMessage
+from codii.connection.ollama import OllamaAdapter
+from codii.connection.lmstudio import LMStudioAdapter
+from codii.connection.vllm import VllmAdapter
+from codii.connection.openai_compat import GenericOpenAIAdapter
+from codii.errors import ConnectionError as CodiiConnectionError
 
 
 # ── Ollama ─────────────────────────────────────────────────────────────────────
@@ -99,7 +99,7 @@ async def test_ollama_connect_error_raises():
         side_effect=httpx.ConnectError("refused")
     )
     adapter = OllamaAdapter(model="gemma4:27b")
-    with pytest.raises(TechneConnectionError):
+    with pytest.raises(CodiiConnectionError):
         async for _ in adapter.send_request([RequestMessage(role="user", content="Hi")]):
             pass
 

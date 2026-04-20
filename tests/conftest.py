@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from techne.connection.base import (
+from codii.connection.base import (
     BackendAdapter,
     Done,
     RequestMessage,
@@ -18,7 +18,7 @@ from techne.connection.base import (
     ToolCall,
     ToolDefinition,
 )
-from techne.fingerprint.schema import (
+from codii.fingerprint.schema import (
     Capabilities,
     CapabilityFingerprint,
     ReasoningSupport,
@@ -79,15 +79,15 @@ def mock_adapter() -> MockAdapter:
 
 
 @pytest.fixture
-def tmp_techne_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Redirect ~/.techne to a tmp dir for tests."""
-    techne_dir = tmp_path / ".techne"
+def tmp_codii_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Redirect ~/.codii to a tmp dir for tests."""
+    codii_dir = tmp_path / ".codii"
     for sub in ("fingerprints", "sessions", "agents"):
-        (techne_dir / sub).mkdir(parents=True)
+        (codii_dir / sub).mkdir(parents=True)
 
-    monkeypatch.setattr("techne.config.config_dir", lambda: techne_dir)
-    monkeypatch.setattr("techne.fingerprint.store.config_dir", lambda: techne_dir)
-    return techne_dir
+    monkeypatch.setattr("codii.config.config_dir", lambda: codii_dir)
+    monkeypatch.setattr("codii.fingerprint.store.config_dir", lambda: codii_dir)
+    return codii_dir
 
 
 @pytest.fixture

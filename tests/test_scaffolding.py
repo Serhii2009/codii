@@ -3,14 +3,14 @@ from __future__ import annotations
 
 import pytest
 
-from techne.scaffolding.selector import select_scaffolding
-from techne.scaffolding.schema import ScaffoldingConfig
+from codii.scaffolding.selector import select_scaffolding
+from codii.scaffolding.schema import ScaffoldingConfig
 
 
 def _make_fp(tier: int, family: str = "gemma4", tool_format: str = "gemma4_tokens", native: bool = True):
     """Create a minimal CapabilityFingerprint for testing."""
     from datetime import datetime, timezone
-    from techne.fingerprint.schema import (
+    from codii.fingerprint.schema import (
         CapabilityFingerprint, Capabilities, ReasoningSupport
     )
     caps = Capabilities(

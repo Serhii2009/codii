@@ -24,8 +24,8 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
-# Techne runtime artifacts (project-local)
-.techne/
+# codii runtime artifacts (project-local)
+.codii/
 
 # IDE
 .idea/

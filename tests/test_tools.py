@@ -4,13 +4,13 @@ from __future__ import annotations
 import pytest
 from pathlib import Path
 
-from techne.tools.read_file import ReadFileTool
-from techne.tools.write_file import WriteFileTool
-from techne.tools.edit_file import EditFileTool, apply_diff
-from techne.tools.list_dir import ListDirTool
-from techne.tools.bash import BashTool
-from techne.tools.todo import TodoTool
-from techne.tools.base import PermissionBand, classify_operation
+from codii.tools.read_file import ReadFileTool
+from codii.tools.write_file import WriteFileTool
+from codii.tools.edit_file import EditFileTool, apply_diff
+from codii.tools.list_dir import ListDirTool
+from codii.tools.bash import BashTool
+from codii.tools.todo import TodoTool
+from codii.tools.base import PermissionBand, classify_operation
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────

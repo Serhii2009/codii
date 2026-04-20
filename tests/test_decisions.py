@@ -6,8 +6,8 @@ import pytest
 from datetime import datetime, timezone
 from pathlib import Path
 
-from techne.decisions.logger import DecisionLogger, show_decisions
-from techne.decisions.schema import DecisionRecord
+from codii.decisions.logger import DecisionLogger, show_decisions
+from codii.decisions.schema import DecisionRecord
 
 
 @pytest.fixture

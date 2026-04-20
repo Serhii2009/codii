@@ -4,9 +4,9 @@ from __future__ import annotations
 import pytest
 from pathlib import Path
 
-from techne.tools.base import PermissionBand, classify_operation
-from techne.permissions.approvals import load_approvals, is_auto_approved
-from techne.permissions.model import check_permission
+from codii.tools.base import PermissionBand, classify_operation
+from codii.permissions.approvals import load_approvals, is_auto_approved
+from codii.permissions.model import check_permission
 
 
 @pytest.fixture
@@ -52,8 +52,8 @@ class TestAutoApprovals:
         assert rules == []
 
     def test_approvals_toml_loaded(self, workspace):
-        (workspace / ".techne").mkdir()
-        (workspace / ".techne" / "approvals.toml").write_text(
+        (workspace / ".codii").mkdir()
+        (workspace / ".codii" / "approvals.toml").write_text(
             '[[auto_approve]]\noperation = "bash"\npattern = "echo *"\n',
             encoding="utf-8",
         )
@@ -91,8 +91,8 @@ class TestCheckPermission:
         assert auto is False
 
     def test_confirmation_auto_approved_by_rule(self, workspace):
-        (workspace / ".techne").mkdir()
-        (workspace / ".techne" / "approvals.toml").write_text(
+        (workspace / ".codii").mkdir()
+        (workspace / ".codii" / "approvals.toml").write_text(
             '[[auto_approve]]\noperation = "bash"\npattern = "*"\n',
             encoding="utf-8",
         )

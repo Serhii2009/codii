@@ -8,12 +8,12 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from techne.fingerprint.schema import (
+from codii.fingerprint.schema import (
     Capabilities,
     CapabilityFingerprint,
     ReasoningSupport,
 )
-from techne.fingerprint.store import (
+from codii.fingerprint.store import (
     fingerprint_path,
     list_fingerprints,
     load_fingerprint,
@@ -90,7 +90,7 @@ def test_slugify_no_consecutive_underscores():
 
 def test_save_and_load_fingerprint(
     sample_fingerprint: CapabilityFingerprint,
-    tmp_techne_dir: Path,
+    tmp_codii_dir: Path,
 ):
     path = save_fingerprint(sample_fingerprint)
     assert path.exists()
@@ -106,18 +106,18 @@ def test_save_and_load_fingerprint(
     assert loaded.capabilities.tier == sample_fingerprint.capabilities.tier
 
 
-def test_load_missing_returns_none(tmp_techne_dir: Path):
+def test_load_missing_returns_none(tmp_codii_dir: Path):
     result = load_fingerprint("ollama", "nonexistent-model", "00000000")
     assert result is None
 
 
-def test_list_fingerprints_empty(tmp_techne_dir: Path):
+def test_list_fingerprints_empty(tmp_codii_dir: Path):
     assert list_fingerprints() == []
 
 
 def test_list_fingerprints_returns_all(
     sample_fingerprint: CapabilityFingerprint,
-    tmp_techne_dir: Path,
+    tmp_codii_dir: Path,
 ):
     # Save two fingerprints with different models
     fp1 = sample_fingerprint
@@ -133,7 +133,7 @@ def test_list_fingerprints_returns_all(
 
 def test_atomic_replace_overwrites_existing(
     sample_fingerprint: CapabilityFingerprint,
-    tmp_techne_dir: Path,
+    tmp_codii_dir: Path,
 ):
     """Second save must overwrite without error (tests Windows Path.replace() behaviour)."""
     save_fingerprint(sample_fingerprint)
@@ -154,7 +154,7 @@ def test_atomic_replace_overwrites_existing(
 
 def test_fingerprint_json_is_utf8(
     sample_fingerprint: CapabilityFingerprint,
-    tmp_techne_dir: Path,
+    tmp_codii_dir: Path,
 ):
     path = save_fingerprint(sample_fingerprint)
     with open(path, encoding="utf-8") as f:

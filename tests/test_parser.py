@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import pytest
 
-from techne.parser.dispatch import get_parser
-from techne.parser.gemma4 import Gemma4Parser
-from techne.parser.generic import GenericParser
-from techne.parser.hermes import HermesParser
-from techne.parser.mistral import MistralParser
-from techne.parser.qwen import QwenParser
-from techne.parser.base import strip_reasoning, try_parse_json, RepairTrace
+from codii.parser.dispatch import get_parser
+from codii.parser.gemma4 import Gemma4Parser
+from codii.parser.generic import GenericParser
+from codii.parser.hermes import HermesParser
+from codii.parser.mistral import MistralParser
+from codii.parser.qwen import QwenParser
+from codii.parser.base import strip_reasoning, try_parse_json, RepairTrace
 
 
 # ── dispatch ──────────────────────────────────────────────────────────────────

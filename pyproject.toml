@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "techne"
+name = "codii"
 version = "0.1.0"
 description = "Terminal-native agentic coding runtime for local open-weight models"
 readme = "README.md"
@@ -29,10 +29,10 @@ dev = [
 ]
 
 [project.scripts]
-techne = "techne.cli:main"
+codii = "codii.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/techne"]
+packages = ["src/codii"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -41,7 +41,7 @@ testpaths = ["tests"]
 [tool.mypy]
 python_version = "3.11"
 strict = true
-files = ["src/techne"]
+files = ["src/codii"]
 ignore_missing_imports = true
 
 [tool.ruff]
