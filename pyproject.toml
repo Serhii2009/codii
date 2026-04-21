@@ -16,6 +16,7 @@ dependencies = [
     "prompt_toolkit>=3.0",
     "pydantic>=2.0",
     "tomli-w>=1.0",
+    "pyfiglet>=1.0",
 ]
 
 [project.optional-dependencies]

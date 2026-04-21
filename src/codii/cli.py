@@ -307,11 +307,12 @@ def _cmd_default(args: argparse.Namespace) -> None:
             sys.exit(1)
 
     caps = fp.effective_capabilities()
-    print_codii_mark(model=fp.model, tier=caps.tier)
 
     # Determine workspace (CWD by default)
     from pathlib import Path
     workspace = Path.cwd()
+
+    print_codii_mark(model=fp.model, tier=caps.tier, workspace=workspace)
 
     # Build scaffolding config
     from codii.scaffolding.selector import select_scaffolding

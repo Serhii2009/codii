@@ -11,7 +11,6 @@ from rich.console import Console
 from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
-from rich.text import Text
 
 from codii.connection.base import (
     BackendAdapter,
@@ -165,11 +164,11 @@ def _render_plan_panel(steps: list[str], statuses: list[str], title: str = "Plan
     table.add_column()
     icons = {
         "completed": "[green]✓[/green]",
-        "active": "[cyan]●[/cyan]",
-        "pending": "[dim]○[/dim]",
+        "active": "[bold cyan]▶[/bold cyan]",
+        "pending": "[dim]□[/dim]",
     }
     for i, (step, status) in enumerate(zip(steps, statuses), 1):
-        icon = icons.get(status, "[dim]○[/dim]")
+        icon = icons.get(status, "[dim]□[/dim]")
         if status == "active":
             label = f"[bold]{i}. {step}[/bold]"
         elif status == "completed":
@@ -177,7 +176,16 @@ def _render_plan_panel(steps: list[str], statuses: list[str], title: str = "Plan
         else:
             label = f"{i}. {step}"
         table.add_row(icon, label)
-    console.print(Panel(table, title=f"[bold]{title}[/bold]", border_style="cyan", padding=(0, 1)))
+    completed = statuses.count("completed")
+    total = len(steps)
+    footer = f"[dim]Step {completed + 1} of {total}[/dim]" if total > 0 else None
+    console.print(Panel(
+        table,
+        title=f"[bold]{title}[/bold]",
+        subtitle=footer,
+        border_style="cyan",
+        padding=(0, 1),
+    ))
 
 
 def _write_plan_to_disk(steps: list[str], path: "Path") -> None:
@@ -292,6 +300,143 @@ async def _ask_plan_approval() -> str:
     return state.result
 
 
+async def _ask_tool_confirm(tool_name: str, arg: str) -> bool:
+    """Keyboard-driven Allow / Deny prompt for tool permission. Returns True if allowed."""
+    import sys as _sys
+    from prompt_toolkit import Application
+    from prompt_toolkit.key_binding import KeyBindings as _KB
+    from prompt_toolkit.layout import Layout
+    from prompt_toolkit.layout.containers import Window
+    from prompt_toolkit.layout.controls import FormattedTextControl
+    from prompt_toolkit.formatted_text import HTML
+
+    console.print(f"\n  [bold]{tool_name}[/bold]({arg})")
+
+    if not _sys.stdout.isatty():
+        return True  # non-TTY: auto-allow (tests, CI)
+
+    class _State:
+        selected = 0  # 0=Allow, 1=Deny
+
+    state = _State()
+
+    def _display():
+        parts = []
+        for i, (label, color) in enumerate([("Allow", "ansigreen"), ("Deny", "ansired")]):
+            if i == state.selected:
+                parts.append(f"<b><{color}>❯ {label}</{color}></b>")
+            else:
+                parts.append(f"  {label}")
+        return HTML("    ".join(parts))
+
+    kb = _KB()
+
+    @kb.add("right")
+    @kb.add("tab")
+    def _right(event):
+        state.selected = (state.selected + 1) % 2
+        event.app.invalidate()
+
+    @kb.add("left")
+    @kb.add("s-tab")
+    def _left(event):
+        state.selected = (state.selected - 1) % 2
+        event.app.invalidate()
+
+    @kb.add("enter")
+    def _confirm(event):
+        event.app.exit()
+
+    @kb.add("y")
+    @kb.add("Y")
+    def _yes(event):
+        state.selected = 0
+        event.app.exit()
+
+    @kb.add("n")
+    @kb.add("N")
+    @kb.add("escape")
+    @kb.add("c-c")
+    def _no(event):
+        state.selected = 1
+        event.app.exit()
+
+    control = FormattedTextControl(_display, focusable=True)
+    layout = Layout(Window(content=control), focused_element=control)
+    app = Application(layout=layout, key_bindings=kb, full_screen=False)
+    await app.run_async()
+    console.print()
+    return state.selected == 0
+
+
+async def _ask_step_action(step_num: int, total: int) -> str:
+    """Keyboard prompt between plan steps. Returns 'continue', 'skip', or 'quit'."""
+    import sys as _sys
+    from prompt_toolkit import Application
+    from prompt_toolkit.key_binding import KeyBindings as _KB
+    from prompt_toolkit.layout import Layout
+    from prompt_toolkit.layout.containers import Window
+    from prompt_toolkit.layout.controls import FormattedTextControl
+    from prompt_toolkit.formatted_text import HTML
+
+    if not _sys.stdout.isatty():
+        return "continue"  # non-TTY: auto-continue (tests, CI)
+
+    options = ["continue", "skip", "quit"]
+    labels = {"continue": "[Enter] continue", "skip": "[s] skip", "quit": "[q] quit"}
+
+    class _State:
+        selected = 0
+
+    state = _State()
+
+    def _display():
+        parts = []
+        for i, opt in enumerate(options):
+            if i == state.selected:
+                parts.append(f"<b><ansicyan>❯ {labels[opt]}</ansicyan></b>")
+            else:
+                parts.append(f"  <ansiwhite>{labels[opt]}</ansiwhite>")
+        return HTML(f"  <b>▶ Step {step_num}/{total}</b>    " + "    ".join(parts))
+
+    kb = _KB()
+
+    @kb.add("right")
+    @kb.add("tab")
+    def _right(event):
+        state.selected = (state.selected + 1) % len(options)
+        event.app.invalidate()
+
+    @kb.add("left")
+    @kb.add("s-tab")
+    def _left(event):
+        state.selected = (state.selected - 1) % len(options)
+        event.app.invalidate()
+
+    @kb.add("enter")
+    def _confirm(event):
+        event.app.exit()
+
+    @kb.add("s")
+    def _skip(event):
+        state.selected = 1
+        event.app.exit()
+
+    @kb.add("q")
+    @kb.add("escape")
+    @kb.add("c-c")
+    def _quit(event):
+        state.selected = 2
+        event.app.exit()
+
+    control = FormattedTextControl(_display, focusable=True)
+    layout = Layout(Window(content=control), focused_element=control)
+    app = Application(layout=layout, key_bindings=kb, full_screen=False)
+    await app.run_async()
+    console.print()
+    return options[state.selected]
+
+
 async def _collect_response(
     adapter: BackendAdapter,
     messages: list[RequestMessage],
@@ -329,6 +474,14 @@ async def _collect_response(
                 status_text[0] = f"calling {tc.name}..."
             case Done():
                 break
+
+    # Final frame: render as Markdown when there are no tool calls
+    if live is not None and text_parts and not tool_calls:
+        from rich.markdown import Markdown as _MD
+        try:
+            live.update(_MD("".join(text_parts)))
+        except Exception:
+            pass  # preserve plain-text fallback already shown
 
     return "".join(text_parts), tool_calls
 
@@ -397,15 +550,11 @@ async def _execute_tool(
     if band == PermissionBand.CONFIRMATION and not auto_approved:
         decision_logger.log("permission", {"tool": call.name, "band": "confirmation", "path": str(path)})
         if session.auto_mode:
-            console.print(f"  [dim][auto] approved {call.name}({path_arg or ''})[/dim]")
+            console.print(f"  [dim][auto] {call.name}({path_arg or ''}) → allowed[/dim]")
         else:
             try:
-                console.print(
-                    f"\n  [yellow bold]?[/yellow bold] Allow [bold]{call.name}[/bold]"
-                    f"({path_arg or ''})  [dim]Enter=yes  Esc=no[/dim]"
-                )
-                answer = await prompt_session.prompt_async("  › ")
-                if answer.strip().lower() not in ("y", "yes", ""):
+                allowed = await _ask_tool_confirm(call.name, path_arg or "")
+                if not allowed:
                     return ToolResult(success=False, output="", error="User denied permission.")
             except (KeyboardInterrupt, EOFError):
                 return ToolResult(success=False, output="", error="User denied permission.")
@@ -421,12 +570,10 @@ async def _execute_tool(
         and path.resolve() not in {p.resolve() for p in session.edit_scope}
     ):
         names = ", ".join(p.name for p in session.edit_scope)
-        console.print(
-            f"\n  [yellow]⚠[/yellow] {call.name} {path_arg} is outside edit scope ({names})"
-        )
+        console.print(f"\n  [yellow]⚠[/yellow] {path_arg} is outside edit scope ({names})")
         try:
-            ans = await prompt_session.prompt_async("  Allow out-of-scope write? [y/N] ")
-            if ans.strip().lower() not in ("y", "yes"):
+            allowed = await _ask_tool_confirm("out-of-scope write", path_arg or "")
+            if not allowed:
                 return ToolResult(success=False, output="", error="Out-of-scope write rejected.")
         except (KeyboardInterrupt, EOFError):
             return ToolResult(success=False, output="", error="Out-of-scope write rejected.")
@@ -770,10 +917,17 @@ async def run_session(
     parser = get_parser(scaffolding.parser_key)
 
     try:
-        from prompt_toolkit.formatted_text import HTML
-        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.application import Application
+        from prompt_toolkit.buffer import Buffer
+        from prompt_toolkit.formatted_text import FormattedText as _FT
+        from prompt_toolkit.history import InMemoryHistory
+        from prompt_toolkit.key_binding import KeyBindings, merge_key_bindings
+        from prompt_toolkit.key_binding.defaults import load_key_bindings
+        from prompt_toolkit.layout import Layout
+        from prompt_toolkit.layout.containers import HSplit, ScrollOffsets, VSplit, Window
+        from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+        from prompt_toolkit.layout.processors import BeforeInput
         from prompt_toolkit.shortcuts import PromptSession
-        from prompt_toolkit.styles import Style as _PTStyle
 
         kb = KeyBindings()
 
@@ -783,30 +937,28 @@ async def run_session(
 
         @kb.add("s-tab")
         def _toggle_mode(event: Any) -> None:
-            modes = ["auto", "plan", "edit"]
-            if session.mode in modes:
-                session.mode = modes[(modes.index(session.mode) + 1) % len(modes)]
+            session.mode = "plan" if session.mode != "plan" else "edit"
+            event.app.invalidate()
 
-        def _bottom_toolbar() -> HTML:
-            mode = session.mode.upper()
+        @kb.add("c-l")
+        def _clear_screen(event: Any) -> None:
+            event.app.renderer.clear()
+
+        def _mode_color() -> str:
+            if session.mode == "edit":
+                return "fg:#e07a30"
+            if session.mode in ("plan", "execute"):
+                return "fg:#4a9eff"
+            return "fg:#666666"
+
+        def _top_label() -> str:
+            if session.mode == "edit":
+                return " ✎ edit (shift+tab to switch mode) "
+            if session.mode == "plan":
+                return " ⏸ plan (shift+tab to switch mode) "
             if session.mode == "execute" and session.plan_steps:
-                idx = session.active_plan_step
-                total = len(session.plan_steps)
-                step_text = (session.plan_steps[idx][:50] if idx < total else "done")
-                return HTML(f"<b>{mode}</b>  step {idx + 1}/{total}: {step_text}")
-            if session.mode == "edit" and session.edit_scope:
-                names = ", ".join(p.name for p in session.edit_scope)
-                return HTML(f"<b>EDIT</b>  scope: {names}")
-            return HTML(f"<b>{mode}</b>")
-
-        _toolbar_style = _PTStyle.from_dict({"bottom-toolbar": "bg:#1a1a1a #888888"})
-
-        session_obj: PromptSession[str] = PromptSession(
-            "› ",
-            key_bindings=kb,
-            bottom_toolbar=_bottom_toolbar,
-            style=_toolbar_style,
-        )
+                return f" ▶ {session.active_plan_step + 1}/{len(session.plan_steps)} "
+            return " codii (shift+tab to switch mode) "
 
         # Single-keypress confirmation session
         _confirm_kb = KeyBindings()
@@ -825,6 +977,93 @@ async def run_session(
             event.app.exit(result="n")
 
         confirm_session_obj: PromptSession[str] = PromptSession(key_bindings=_confirm_kb)
+
+        _prompt_history = InMemoryHistory()
+        _simple_ps: PromptSession[str] = PromptSession()
+
+        async def _main_prompt() -> str:
+            """Custom HSplit: top bar | auto-height scrollable input | bottom bar."""
+            # multiline=True: up/down navigate visual lines; paste lands fully in buffer.
+            buf = Buffer(history=_prompt_history, multiline=True)
+
+            buf_control = BufferControl(
+                buffer=buf,
+                input_processors=[BeforeInput("❯ ")],
+                focusable=True,
+            )
+
+            def _input_height() -> int:
+                """Natural content height capped at terminal rows-2."""
+                try:
+                    from prompt_toolkit import get_app
+                    _a = get_app()
+                    rows, cols = _a.output.get_size().rows, _a.output.get_size().columns
+                except Exception:
+                    import shutil
+                    _s = shutil.get_terminal_size()
+                    rows, cols = _s.lines, _s.columns
+                max_h = max(1, rows - 2)
+                try:
+                    ph = buf_control.preferred_height(
+                        cols, max_h, wrap_lines=True, get_line_prefix=None
+                    )
+                except TypeError:
+                    try:
+                        ph = buf_control.preferred_height(cols, max_h)
+                    except Exception:
+                        ph = None
+                return min(max(1, ph if ph is not None else 1), max_h)
+
+            _submit_kb = KeyBindings()
+
+            # eager=True fires before load_key_bindings()'s "insert newline" handler,
+            # so Enter submits even though the buffer is in multiline mode.
+            @_submit_kb.add("enter", eager=True)
+            def _submit(event: Any) -> None:
+                if buf.text.strip():
+                    _prompt_history.append_string(buf.text)
+                event.app.exit()
+
+            # Ctrl-D: exit when buffer empty (standard shell behaviour), else delete char.
+            @_submit_kb.add("c-d", eager=True)
+            def _eof(event: Any) -> None:
+                if not buf.text:
+                    raise EOFError
+                event.current_buffer.delete(count=1)
+
+            input_win = Window(
+                content=buf_control,
+                wrap_lines=True,
+                height=_input_height,
+                scroll_offsets=ScrollOffsets(top=2, bottom=2),
+            )
+            # Separators use Window(char="─") so prompt_toolkit fills them to
+            # the exact allocated width automatically — no manual shutil/cols
+            # arithmetic, no Unicode-width miscounting, no resize artifacts.
+            # The top bar is a VSplit: 4 fixed dashes | mode label | fill dashes.
+            top_bar = VSplit([
+                Window(width=4, char="─", style=_mode_color),
+                Window(
+                    content=FormattedTextControl(_top_label, focusable=False),
+                    dont_extend_width=True,
+                    style=_mode_color,
+                ),
+                Window(char="─", style=_mode_color),
+            ], height=1)
+            bottom_bar = Window(char="─", height=1, style=_mode_color)
+            layout = Layout(
+                HSplit([top_bar, input_win, bottom_bar]),
+                focused_element=input_win,
+            )
+            all_kb = merge_key_bindings([load_key_bindings(), kb, _submit_kb])
+            app: Application[None] = Application(
+                layout=layout,
+                key_bindings=all_kb,
+                erase_when_done=True,
+                full_screen=False,
+            )
+            await app.run_async()
+            return buf.text
 
         # ── Nested session functions (closures over outer scope) ───────────────
 
@@ -983,6 +1222,9 @@ async def run_session(
                     _path_arg = call.arguments.get("path", "")
                     _cmd_arg = call.arguments.get("command", "")
                     _short = _path_arg or (_cmd_arg[:40] if _cmd_arg else "")
+                    _call_display = f"{call.name}({_short})" if _short else call.name
+
+                    console.print(f"  [dim]→ {_call_display}[/dim]")
 
                     transcript.write_event("tool_call", {
                         "name": call.name,
@@ -1005,11 +1247,12 @@ async def run_session(
 
                     if result.success:
                         _res = {
-                            "write_file": "written",
-                            "read_file": f"{(result.output or '').count(chr(10)) + 1}L",
-                            "list_dir": f"{len((result.output or '').splitlines())} entries",
-                        }.get(call.name, (result.output or "").strip()[:40].replace("\n", " "))
-                        console.print(f"  [dim]{call.name} {_short} → {_res}[/dim]")
+                            "write_file": f"Written: {_path_arg}",
+                            "read_file": f"Read: {_path_arg} ({(result.output or '').count(chr(10)) + 1} lines)",
+                            "list_dir": f"Listed: {_path_arg} ({len((result.output or '').splitlines())} entries)",
+                            "bash": "Exit 0",
+                        }.get(call.name, (result.output or "").strip()[:50].replace("\n", " "))
+                        console.print(f"  [green]✓[/green] [dim]{_res}[/dim]")
                         if call.name == "write_file":
                             raw_p = call.arguments.get("path")
                             if raw_p:
@@ -1022,7 +1265,8 @@ async def run_session(
                                 "Respond with a brief confirmation and stop."
                             )
                     else:
-                        console.print(f"  [dim]{call.name} {_short}[/dim] [red]{result.error}[/red]")
+                        err_preview = (result.error or "")[:60]
+                        console.print(f"  [red]✗[/red] [dim]{err_preview}[/dim]")
 
                     tool_results_content.append(
                         f"Tool: {call.name}\nResult: {'OK' if result.success else 'ERROR'}\n"
@@ -1126,7 +1370,7 @@ async def run_session(
                     while not mod_request:
                         try:
                             mod_request = (
-                                await session_obj.prompt_async("  modification › ")
+                                await _simple_ps.prompt_async("  modification › ")
                             ).strip()
                         except (KeyboardInterrupt, EOFError):
                             break
@@ -1178,8 +1422,23 @@ async def run_session(
                 return
 
             step_desc = session.plan_steps[idx]
+            total = len(session.plan_steps)
             session.plan_step_status[idx] = "active"
             _render_plan_panel(session.plan_steps, session.plan_step_status, f"Step {idx + 1}")
+
+            action = await _ask_step_action(idx + 1, total)
+            if action == "quit":
+                console.print("[dim]Exiting plan execution.[/dim]")
+                session.mode = "auto"
+                return
+            if action == "skip":
+                session.plan_step_status[idx] = "completed"
+                session.active_plan_step = idx + 1
+                nxt = session.active_plan_step
+                if nxt < len(session.plan_steps):
+                    session.plan_step_status[nxt] = "active"
+                _render_plan_panel(session.plan_steps, session.plan_step_status)
+                return
 
             await _run_taor_turn(f"Execute this step: {step_desc}")
 
@@ -1203,7 +1462,7 @@ async def run_session(
             if not session.plan_steps:
                 console.print("[dim]No active plan to edit.[/dim]")
                 return
-            new_steps = await _edit_steps_inline(session.plan_steps, session_obj)
+            new_steps = await _edit_steps_inline(session.plan_steps, _simple_ps)
             old_status = list(session.plan_step_status)
             session.plan_steps = new_steps
             session.plan_step_status = [
@@ -1228,7 +1487,7 @@ async def run_session(
         while True:
             try:
                 console.print()
-                user_input = await session_obj.prompt_async()
+                user_input = await _main_prompt()
             except (KeyboardInterrupt, EOFError):
                 console.print("\n[dim]Exiting session.[/dim]")
                 break
@@ -1268,11 +1527,30 @@ async def run_session(
                     console.print("[dim]No edit scope set.[/dim]")
                 continue
 
-            # Display user message as a distinct styled block
-            console.print()
-            console.print(Text(f"  {stripped}", style="bold white on #1a3a5c"))
-
             transcript.write_event("user_message", {"content": stripped})
+            # Submit echo: print mode-colored styled block (Application erases its own area)
+            if session.mode == "edit":
+                _echo_color = "#e07a30"
+                _echo_prefix = "✎ edit"
+            elif session.mode in ("plan", "execute"):
+                _echo_color = "#4a9eff"
+                _echo_prefix = "⏸ plan"
+            else:
+                _echo_color = "#888888"
+                _echo_prefix = "❯"
+            import rich.box as _rich_box
+            _echo_text = stripped[:200] + ("…" if len(stripped) > 200 else "")
+            console.print(
+                Panel(
+                    f"[white]{_echo_text}[/white]",
+                    border_style=_echo_color,
+                    title=f"[bold {_echo_color}]{_echo_prefix}[/bold {_echo_color}]",
+                    title_align="left",
+                    padding=(0, 1),
+                    box=_rich_box.ROUNDED,
+                )
+            )
+            console.print()
 
             # Mode dispatch
             if session.mode == "plan" or _should_plan(stripped):
