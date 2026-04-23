@@ -76,7 +76,10 @@ class BashTool:
     @timed_result
     async def execute(self, arguments: dict[str, Any], workspace: Path) -> ToolResult:
         command = arguments.get("command", "")
-        timeout = min(int(arguments.get("timeout", _DEFAULT_TIMEOUT)), _MAX_TIMEOUT)
+        try:
+            timeout = min(int(float(str(arguments.get("timeout") or _DEFAULT_TIMEOUT))), _MAX_TIMEOUT)
+        except (ValueError, TypeError):
+            timeout = _DEFAULT_TIMEOUT
 
         if not command.strip():
             return ToolResult(success=False, output="", error="No command provided.")

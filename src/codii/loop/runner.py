@@ -627,6 +627,77 @@ _PLANNER_SYSTEM = (
     "Do not execute anything. Plan only. Return the plan and nothing else."
 )
 
+_CHAT_SYSTEM = (
+    "You are an expert pair programmer and software engineering assistant embedded in a "
+    "terminal coding tool called Codii. Your role is to provide thoughtful, thorough "
+    "answers to programming questions, explain code and concepts clearly, suggest "
+    "architecture improvements, review logic, and help debug issues — all without "
+    "modifying any files yourself.\n\n"
+    "Guidelines:\n"
+    "- Always respond in Markdown. Use headers, code blocks (with language tags), and "
+    "  bullet lists to structure your answers clearly.\n"
+    "- Be thorough: cover edge cases, tradeoffs, and alternatives when they matter. "
+    "  Short answers are fine for simple questions; complex questions deserve depth.\n"
+    "- Act as a senior engineer: push back gently when you see a better approach, "
+    "  but respect the developer's intent.\n"
+    "- Do NOT edit, write, or create files. Confine yourself to analysis, explanation, "
+    "  and advice.\n"
+    "- CRITICAL — SOURCE GROUNDING: When this system prompt contains a '## Project source files' "
+    "  section, it holds the actual indexed source code for this session and is your "
+    "  authoritative reference for every turn. "
+    "  Base every answer EXCLUSIVELY on what is shown there — do NOT invent, assume, or "
+    "  hallucinate functions, classes, tools, or features absent from that code. "
+    "  If something is not visible, say 'I don\\'t see that in the provided files'.\n"
+    "- Do NOT use LaTeX math notation ($ or $$). Write any mathematical content in "
+    "  plain English or as a code comment.\n"
+    "- Keep your tone conversational but precise.\n"
+    "- If a question is ambiguous, ask one focused clarifying question."
+)
+
+_MODE_CYCLE: dict[str, str] = {"edit": "plan", "plan": "chat", "chat": "edit", "auto": "edit"}
+
+_SLASH_COMMANDS: list[tuple[str, str]] = [
+    ("/help",      "Show available commands"),
+    ("/clear",     "Clear conversation history"),
+    ("/compact",   "Summarize context to free tokens"),
+    ("/context",   "Show detailed context usage breakdown"),
+    ("/init",      "Generate CODII.md project documentation"),
+    ("/index",     "Re-index workspace files for Chat mode"),
+    ("/chat",      "Switch to chat mode"),
+    ("/edit",      "Switch to edit mode"),
+    ("/plan",      "Switch to plan mode"),
+    ("/plan edit", "Open plan editor"),
+    ("/scope",     "Show current edit scope"),
+    ("/auto",      "Toggle auto-approval"),
+    ("/exit",      "Exit session"),
+]
+
+
+class SlashCompleter:
+    """Returns completions only when the input line starts with '/'.
+
+    Inherits get_completions_async from prompt_toolkit.completion.Completer,
+    which wraps get_completions so the async buffer path doesn't AttributeError.
+    """
+
+    def get_completions(self, document: Any, complete_event: Any) -> Any:
+        from prompt_toolkit.completion import Completion
+        text = document.text_before_cursor.lstrip()
+        if not text.startswith("/"):
+            return
+        for cmd, desc in _SLASH_COMMANDS:
+            if cmd.startswith(text):
+                yield Completion(
+                    cmd,
+                    start_position=-len(text),
+                    display=cmd,
+                    display_meta=desc,
+                )
+
+    async def get_completions_async(self, document: Any, complete_event: Any) -> Any:
+        for completion in self.get_completions(document, complete_event):
+            yield completion
+
 
 def _should_plan(user_input: str) -> bool:
     stripped = user_input.strip()
@@ -884,6 +955,7 @@ async def run_session(
 ) -> None:
     """Run an interactive TAOR session."""
     session = Session(workspace, auto_mode=auto_mode)
+    _chat_snapshot: str | None = None
     session_dir = session.session_dir
     session_dir.mkdir(parents=True, exist_ok=True)
 
@@ -924,8 +996,11 @@ async def run_session(
         from prompt_toolkit.key_binding import KeyBindings, merge_key_bindings
         from prompt_toolkit.key_binding.defaults import load_key_bindings
         from prompt_toolkit.layout import Layout
-        from prompt_toolkit.layout.containers import HSplit, ScrollOffsets, VSplit, Window
+        from prompt_toolkit.layout.containers import (
+            HSplit, ScrollOffsets, VSplit, Window, FloatContainer, Float,
+        )
         from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+        from prompt_toolkit.layout.menus import CompletionsMenu
         from prompt_toolkit.layout.processors import BeforeInput
         from prompt_toolkit.shortcuts import PromptSession
 
@@ -937,7 +1012,7 @@ async def run_session(
 
         @kb.add("s-tab")
         def _toggle_mode(event: Any) -> None:
-            session.mode = "plan" if session.mode != "plan" else "edit"
+            session.mode = _MODE_CYCLE.get(session.mode, "edit")
             event.app.invalidate()
 
         @kb.add("c-l")
@@ -949,16 +1024,20 @@ async def run_session(
                 return "fg:#e07a30"
             if session.mode in ("plan", "execute"):
                 return "fg:#4a9eff"
+            if session.mode == "chat":
+                return "fg:#5fb45a"
             return "fg:#666666"
 
         def _top_label() -> str:
             if session.mode == "edit":
-                return " ✎ edit (shift+tab to switch mode) "
+                return " ✎ edit (shift+tab to cycle modes) "
             if session.mode == "plan":
-                return " ⏸ plan (shift+tab to switch mode) "
+                return " ⏸ plan (shift+tab to cycle modes) "
+            if session.mode == "chat":
+                return " 💬 chat (shift+tab to cycle modes) "
             if session.mode == "execute" and session.plan_steps:
                 return f" ▶ {session.active_plan_step + 1}/{len(session.plan_steps)} "
-            return " codii (shift+tab to switch mode) "
+            return " codii (shift+tab to cycle modes) "
 
         # Single-keypress confirmation session
         _confirm_kb = KeyBindings()
@@ -984,7 +1063,12 @@ async def run_session(
         async def _main_prompt() -> str:
             """Custom HSplit: top bar | auto-height scrollable input | bottom bar."""
             # multiline=True: up/down navigate visual lines; paste lands fully in buffer.
-            buf = Buffer(history=_prompt_history, multiline=True)
+            buf = Buffer(
+                history=_prompt_history,
+                multiline=True,
+                completer=SlashCompleter(),
+                complete_while_typing=True,
+            )
 
             buf_control = BufferControl(
                 buffer=buf,
@@ -1002,7 +1086,7 @@ async def run_session(
                     import shutil
                     _s = shutil.get_terminal_size()
                     rows, cols = _s.lines, _s.columns
-                max_h = max(1, rows - 2)
+                max_h = max(1, rows - 3)
                 try:
                     ph = buf_control.preferred_height(
                         cols, max_h, wrap_lines=True, get_line_prefix=None
@@ -1018,8 +1102,13 @@ async def run_session(
 
             # eager=True fires before load_key_bindings()'s "insert newline" handler,
             # so Enter submits even though the buffer is in multiline mode.
+            # When a completion is highlighted, accept it instead of submitting.
             @_submit_kb.add("enter", eager=True)
             def _submit(event: Any) -> None:
+                cs = buf.complete_state
+                if cs is not None and cs.current_completion is not None:
+                    buf.apply_completion(cs.current_completion)
+                    return
                 if buf.text.strip():
                     _prompt_history.append_string(buf.text)
                 event.app.exit()
@@ -1051,8 +1140,43 @@ async def run_session(
                 Window(char="─", style=_mode_color),
             ], height=1)
             bottom_bar = Window(char="─", height=1, style=_mode_color)
+
+            def _ctx_bar_text() -> list[tuple[str, str]]:
+                caps = fp.effective_capabilities()
+                cap = caps.effective_context_tokens or fp.capabilities.claimed_context_tokens
+                # Include snapshot tokens so chat-mode indexing shows up immediately.
+                # _chat_snapshot is captured from run_session scope via closure.
+                snap_tokens = _estimate_tokens(_chat_snapshot) if _chat_snapshot else 0
+                used = _history_tokens(session.history) + snap_tokens
+                if cap > 0:
+                    pct = int(used * 100 / cap)
+                    used_k = f"{used / 1000:.1f}k" if used >= 100 else ("<0.1k" if used > 0 else "0k")
+                    cap_k  = f"{cap  / 1000:.0f}k"
+                    ctx_str = f"Context: {used_k} / {cap_k} ({pct}%) | {fp.model}"
+                else:
+                    ctx_str = f"Context: calculating… | {fp.model}"
+                return [("fg:#555555", ctx_str), ("", " ")]
+
+            context_bar = VSplit([
+                Window(char=" "),
+                Window(
+                    content=FormattedTextControl(_ctx_bar_text, focusable=False),
+                    dont_extend_width=True,
+                ),
+            ], height=1)
+
             layout = Layout(
-                HSplit([top_bar, input_win, bottom_bar]),
+                FloatContainer(
+                    content=HSplit([top_bar, input_win, bottom_bar, context_bar]),
+                    floats=[
+                        Float(
+                            xcursor=True,
+                            ycursor=True,
+                            transparent=True,
+                            content=CompletionsMenu(max_height=8, scroll_offset=1),
+                        ),
+                    ],
+                ),
                 focused_element=input_win,
             )
             all_kb = merge_key_bindings([load_key_bindings(), kb, _submit_kb])
@@ -1329,6 +1453,173 @@ async def run_session(
                     decision_logger.log("tier_adapt", {"event": "promote", "from": old_tier, "to": scaffolding.tier})
                     console.print(f"[dim]Scaffolding promoted to tier {scaffolding.tier} after sustained clean calls.[/dim]")
 
+        async def _rank_workspace_files(max_ranked: int = 40) -> list[Path]:
+            """Return workspace files ordered by LLM-assessed importance, falling back to heuristics."""
+            from codii.connection.base import collect_response as _cr, RequestMessage as _RM
+            import json as _json, re as _re2
+
+            _skip = {".git", "__pycache__", "node_modules", ".venv", "venv",
+                     ".mypy_cache", ".ruff_cache", "dist", "build", ".codii",
+                     ".pytest_cache", ".eggs"}
+            all_files = sorted(
+                (p for p in workspace.rglob("*")
+                 if p.is_file() and not any(s in p.parts for s in _skip)),
+                key=lambda p: str(p),
+            )
+            if not all_files:
+                return []
+
+            # Always use forward slashes so the LLM returns consistent paths on
+            # all platforms (Windows Path.relative_to() produces backslashes).
+            def _rel_fwd(p: Path) -> str:
+                return p.relative_to(workspace).as_posix()
+
+            rel_paths = [_rel_fwd(p) for p in all_files]
+            paths_for_llm = rel_paths[:300]
+
+            ranking_prompt = (
+                "Given a list of file paths in a directory, return a JSON array of the most "
+                "important file paths to read first for understanding the folder's purpose. "
+                "Use your knowledge of naming conventions: README*, manifest files "
+                "(package.json, Cargo.toml, pyproject.toml, Makefile, Dockerfile, etc.), "
+                "entry points (main.*, index.*, app.*), and overview-level files rank highest. "
+                "Do NOT assume a specific project type — let the actual filenames guide you. "
+                f"Return ONLY a JSON array of up to {max_ranked} exact path strings from the "
+                "input list. No explanation."
+            )
+            try:
+                raw, _, _ = await asyncio.wait_for(
+                    _cr(adapter, messages=[
+                        _RM(role="system", content=ranking_prompt),
+                        _RM(role="user", content="\n".join(paths_for_llm)),
+                    ]),
+                    timeout=15.0,
+                )
+                m = _re2.search(r"\[.*?\]", raw, _re2.DOTALL)
+                ranked_rel: list[str] = _json.loads(m.group(0) if m else raw.strip())
+                # Use forward-slash keys so Windows backslash paths also match.
+                rel_to_path = {_rel_fwd(p): p for p in all_files}
+                ranked_rel_fwd = [r.replace("\\", "/") for r in ranked_rel]
+                ranked = [rel_to_path[r] for r in ranked_rel_fwd if r in rel_to_path]
+                ranked_set = {p.resolve() for p in ranked}
+                remaining = [p for p in all_files if p.resolve() not in ranked_set]
+                return ranked + remaining
+            except Exception:
+                def _rank_key(p: Path) -> tuple:
+                    n = p.name.lower()
+                    high = any(n.startswith(k) for k in (
+                        "readme", "index", "main", "app", "package", "cargo",
+                        "pyproject", "setup", "makefile", "dockerfile",
+                    ))
+                    return (0 if high else 1, p.stat().st_size)
+                return sorted(all_files, key=_rank_key)
+
+        async def _build_chat_snapshot() -> str:
+            """LLM-ranked codebase snapshot for chat context — adapts to any folder type."""
+            caps = fp.effective_capabilities()
+            cap_tokens = (caps.effective_context_tokens
+                          or fp.capabilities.claimed_context_tokens or 32000)
+            budget = int(cap_tokens * 0.25)
+            # Cap per file so no single large file consumes the entire budget.
+            # With budget=8k this gives 2k per file, leaving room for many files.
+            per_file_cap = max(500, budget // 4)
+
+            ranked_files = await _rank_workspace_files(max_ranked=50)
+
+            parts: list[str] = []
+            used = 0
+            _added: set[Path] = set()
+
+            for path in ranked_files:
+                if used >= budget:
+                    break
+                resolved = path.resolve()
+                if resolved in _added:
+                    continue
+                try:
+                    content = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                remaining = budget - used
+                tokens = _estimate_tokens(content)
+                effective_cap = min(per_file_cap, remaining)
+                if tokens > effective_cap:
+                    content = content[: effective_cap * 4] + "\n… [truncated]"
+                    tokens = effective_cap
+                try:
+                    rel = path.relative_to(workspace)
+                except ValueError:
+                    rel = path
+                ext = path.suffix.lstrip(".")
+                parts.append(f"### {rel}\n```{ext}\n{content}\n```")
+                used += tokens
+                _added.add(resolved)
+
+            return "\n\n".join(parts)
+
+        async def _run_chat_turn(task: str) -> None:
+            """Conversational exchange in chat mode — no tool execution."""
+            nonlocal _chat_snapshot
+            if _chat_snapshot is None:
+                console.print(
+                    "[dim]Chat mode will analyze file importance and index the most relevant "
+                    "files from this workspace to give context-aware answers. This reads files "
+                    f"once and may use ~25% of the context window ({fp.model}).[/dim]"
+                )
+                try:
+                    _consent = (await _simple_ps.prompt_async("Proceed? (y/n): ")).strip().lower()
+                except (KeyboardInterrupt, EOFError):
+                    _consent = "n"
+                if _consent in ("y", "yes", ""):  # Enter alone = default yes
+                    console.print("[dim]Analyzing file importance…[/dim]")
+                    _chat_snapshot = await _build_chat_snapshot()
+                    _file_count = _chat_snapshot.count("### ")
+                    _snap_tokens = _estimate_tokens(_chat_snapshot)
+                    console.print(
+                        f"[dim]Indexed {_file_count} key file(s) "
+                        f"(~{_snap_tokens // 1000}k tokens).[/dim]"
+                    )
+                else:
+                    console.print("[dim]Skipped. Chat answers will rely on the project ledger only.[/dim]")
+                    _chat_snapshot = ""  # empty string = declined; won't prompt again
+
+            # Embed the snapshot in the system prompt so it is constant across
+            # every turn and the model always has it as its authoritative reference.
+            # Only the plain task is stored in session.history to keep history compact.
+            snapshot_section = (
+                "\n\n## Project source files\n\n" + _chat_snapshot
+            ) if _chat_snapshot else ""
+            ledger_section = f"\n\n## Project context\n{ledger}" if ledger else ""
+            chat_system = _CHAT_SYSTEM + snapshot_section + ledger_section
+            messages = (
+                [RequestMessage(role="system", content=chat_system)]
+                + list(session.history)
+                + [RequestMessage(role="user", content=task)]
+            )
+            status_text = ["thinking..."]
+            streamed_text: list[str] = []
+            from rich.spinner import Spinner as _Spinner
+            with Live(
+                _Spinner("dots", text="thinking…", style="dim"),
+                console=console,
+                refresh_per_second=16,
+            ) as live:
+                try:
+                    text, _tool_calls = await _collect_response(
+                        adapter, messages, None, status_text,
+                        streamed_text=streamed_text,
+                        live=live,
+                    )
+                except asyncio.CancelledError:
+                    return
+                except Exception as e:
+                    console.print(f"[red]Connection error: {e}[/red]")
+                    return
+            # Store only the plain task (no snapshot) so history stays compact.
+            session.add_message(RequestMessage(role="user", content=task))
+            if text:
+                session.add_message(RequestMessage(role="assistant", content=text))
+
         async def _run_plan_mode(user_input: str) -> None:
             """Generate plan, show panel, await keyboard approval, create todos, switch to execute."""
             raw = user_input.lstrip("/plan").strip() or user_input
@@ -1482,6 +1773,36 @@ async def run_session(
                 session.plan_todo_ids.append(m.group() if m else "")
             _render_plan_panel(session.plan_steps, session.plan_step_status, "Updated Plan")
 
+        # ── Slash-command helpers ───────────────────────────────────────────────
+
+        def _record_cmd(cmd: str, response: str) -> None:
+            """Persist a slash-command exchange in history and transcript."""
+            transcript.write_event("user_message", {"content": cmd})
+            session.add_message(RequestMessage(role="user", content=cmd))
+            transcript.write_event("assistant_message", {"content": response})
+            session.add_message(RequestMessage(role="assistant", content=response))
+
+        def _echo_user_cmd(text: str) -> None:
+            """Print a mode-colored user bubble for a slash command."""
+            import rich.box as _rbox2
+            _colors = {
+                "edit": ("#e07a30", "✎ edit"),
+                "plan": ("#4a9eff", "⏸ plan"),
+                "execute": ("#4a9eff", "⏸ plan"),
+                "chat": ("#5fb45a", "💬 chat"),
+            }
+            _col, _pfx = _colors.get(session.mode, ("#888888", "❯"))
+            _t = text[:200] + ("…" if len(text) > 200 else "")
+            console.print(Panel(
+                f"[white]{_t}[/white]",
+                border_style=_col,
+                title=f"[bold {_col}]{_pfx}[/bold {_col}]",
+                title_align="left",
+                padding=(0, 1),
+                box=_rbox2.ROUNDED,
+            ))
+            console.print()
+
         # ── Outer session loop ──────────────────────────────────────────────────
 
         while True:
@@ -1501,30 +1822,290 @@ async def run_session(
                 console.print("[dim]Goodbye.[/dim]")
                 break
             if stripped == "/auto":
+                _echo_user_cmd(stripped)
                 session.auto_mode = not session.auto_mode
-                console.print(f"[dim]Auto-approval {'enabled' if session.auto_mode else 'disabled'}.[/dim]")
+                _auto_resp = f"Auto-approval {'enabled' if session.auto_mode else 'disabled'}."
+                console.print(f"[dim]{_auto_resp}[/dim]")
+                _record_cmd(stripped, _auto_resp)
                 continue
             if stripped == "/plan":
+                _echo_user_cmd(stripped)
                 session.mode = "plan"
                 console.print("[dim]Plan mode active. Type your task.[/dim]")
+                _record_cmd(stripped, "Switched to Plan mode.")
                 continue
             if stripped == "/plan edit":
+                _echo_user_cmd(stripped)
                 await _plan_edit_flow()
+                _record_cmd(stripped, "Opened plan editor.")
                 continue
             if stripped == "/edit":
+                _echo_user_cmd(stripped)
+                _prev_mode = session.mode
                 session.mode = "edit"
                 console.print("[dim]Edit mode. Mention a file in your next message to set scope.[/dim]")
+                if _prev_mode == "chat":
+                    session.add_message(RequestMessage(role="user", content="[Mode switch: Chat → Edit]"))
+                    session.add_message(RequestMessage(role="assistant", content=(
+                        "Switching to Edit mode. Previous responses were in read-only Chat mode "
+                        "where file tools are not used. I'll use the available tools going forward."
+                    )))
+                _record_cmd(stripped, "Switched to Edit mode.")
                 continue
             if stripped == "/scope":
+                _echo_user_cmd(stripped)
                 if session.edit_scope:
                     console.print("[dim]Edit scope:[/dim]")
+                    _scope_lines: list[str] = []
                     for _sp in session.edit_scope:
                         try:
-                            console.print(f"  [cyan]{_sp.relative_to(workspace)}[/cyan]")
+                            _sl = str(_sp.relative_to(workspace))
                         except ValueError:
-                            console.print(f"  [cyan]{_sp}[/cyan]")
+                            _sl = str(_sp)
+                        console.print(f"  [cyan]{_sl}[/cyan]")
+                        _scope_lines.append(_sl)
+                    _scope_resp = "Edit scope:\n" + "\n".join(f"- {l}" for l in _scope_lines)
                 else:
                     console.print("[dim]No edit scope set.[/dim]")
+                    _scope_resp = "No edit scope set."
+                _record_cmd(stripped, _scope_resp)
+                continue
+
+            if stripped == "/help":
+                _echo_user_cmd(stripped)
+                _help_cmds = [
+                    ("/help",      "Show this help"),
+                    ("/clear",     "Clear conversation history"),
+                    ("/compact",   "Summarize context to free tokens"),
+                    ("/context",   "Show detailed context usage"),
+                    ("/init",      "Generate CODII.md documentation"),
+                    ("/index",     "Re-index workspace files for Chat mode"),
+                    ("/chat",      "Switch to chat mode"),
+                    ("/edit",      "Switch to edit mode"),
+                    ("/plan",      "Switch to plan mode"),
+                    ("/scope",     "Show current edit scope"),
+                    ("/auto",      "Toggle auto-approval"),
+                    ("/exit",      "Exit session"),
+                ]
+                console.print("[bold]Commands:[/bold]")
+                for _cmd, _desc in _help_cmds:
+                    console.print(f"  [cyan]{_cmd:<14}[/cyan] [dim]{_desc}[/dim]")
+                _help_text = "Available commands:\n\n" + "\n".join(
+                    f"- `{c}` — {d}" for c, d in _help_cmds
+                )
+                _record_cmd(stripped, _help_text)
+                continue
+
+            if stripped == "/clear":
+                _echo_user_cmd(stripped)
+                session.history.clear()
+                session.turn_count = 0
+                console.print("[dim]Conversation cleared.[/dim]")
+                continue
+
+            if stripped == "/compact":
+                _echo_user_cmd(stripped)
+                if len(session.history) < 4:
+                    console.print("[dim]Nothing to compact yet.[/dim]")
+                else:
+                    console.print("[dim]Compacting context…[/dim]")
+                    await _compact_context(session, adapter, decision_logger, system_prompt)
+                continue
+
+            if stripped == "/context":
+                _echo_user_cmd(stripped)
+                _caps = fp.effective_capabilities()
+                _cap  = _caps.effective_context_tokens or fp.capabilities.claimed_context_tokens
+                _used = _history_tokens(session.history)
+                _sys  = _estimate_tokens(system_prompt)
+                console.print("[bold]Context breakdown:[/bold]")
+                console.print(f"  System prompt : [cyan]{_sys:,}[/cyan] tokens (est.)")
+                console.print(f"  History       : [cyan]{_used:,}[/cyan] tokens (est.)")
+                console.print(f"  Total in use  : [cyan]{_used + _sys:,}[/cyan] tokens")
+                _ctx_lines = [
+                    f"System prompt: {_sys:,} tokens",
+                    f"History: {_used:,} tokens",
+                    f"Total: {_used + _sys:,} tokens",
+                ]
+                if _cap:
+                    _pct = int((_used + _sys) * 100 / _cap)
+                    console.print(f"  Window        : [cyan]{_cap:,}[/cyan] tokens ({_pct}% used)")
+                    _ctx_lines.append(f"Window: {_cap:,} tokens ({_pct}% used)")
+                console.print(f"  Model         : [cyan]{fp.model}[/cyan]")
+                _ctx_lines.append(f"Model: {fp.model}")
+                _record_cmd(stripped, "\n".join(_ctx_lines))
+                continue
+
+            if stripped == "/init":
+                _echo_user_cmd(stripped)
+                from codii.connection.base import collect_response as _cr, RequestMessage as _RM
+                from datetime import datetime as _dt
+                _init_path = workspace / "CODII.md"
+                console.print("[dim]Generating CODII.md…[/dim]")
+
+                # ── Discover facts from the project ──────────────────────────
+                _name_str = "Codii"
+                _deps_str = ""
+                _entry_str = ""
+                _pyproject_path = workspace / "pyproject.toml"
+                if _pyproject_path.exists():
+                    try:
+                        try:
+                            import tomllib as _toml
+                        except ImportError:
+                            import tomli as _toml  # type: ignore[no-redef]
+                        with _pyproject_path.open("rb") as _f:
+                            _pdata = _toml.load(_f)
+                        _proj = _pdata.get("project", {})
+                        _name_str = _proj.get("name", _name_str).capitalize()
+                        _deps_str = "\n".join(
+                            f"- {d}" for d in _proj.get("dependencies", [])[:20]
+                        )
+                        _scripts = _proj.get("scripts", {})
+                        if _scripts:
+                            _entry_str = next(iter(_scripts.keys()))
+                    except Exception:
+                        pass
+
+                # Extract tree section from ledger (up to 60 lines)
+                _tree_lines: list[str] = []
+                _in_tree = False
+                for _ln in ledger.splitlines():
+                    if _ln.startswith("## Project structure"):
+                        _in_tree = True
+                        continue
+                    if _in_tree:
+                        if _ln.startswith("##"):
+                            break
+                        _tree_lines.append(_ln)
+                _tree_str = "\n".join(_tree_lines[:60])
+
+                # Read top-ranked files for richer LLM context (LLM-driven, not hardcoded)
+                _extra_ctx = ""
+                try:
+                    _top_files = await asyncio.wait_for(
+                        _rank_workspace_files(max_ranked=8), timeout=15.0
+                    )
+                    for _cf in _top_files[:8]:
+                        try:
+                            _txt = _cf.read_text(encoding="utf-8", errors="replace")[:2000]
+                            _extra_ctx += (
+                                f"\n\n### {_cf.relative_to(workspace)}\n"
+                                f"```{_cf.suffix.lstrip('.')}\n{_txt}\n```"
+                            )
+                        except OSError:
+                            pass
+                except Exception:
+                    pass
+
+                # ── Try LLM generation ────────────────────────────────────────
+                _init_prompt = (
+                    "Generate a CODII.md documentation file for this folder. "
+                    "Your primary task is the **Overview** section: examine the provided file "
+                    "tree and file contents to determine the *actual* purpose of this folder — "
+                    "do not assume it is a coding project. It might be a novel, research notes, "
+                    "a config repo, a web app, or anything else. Write a specific, "
+                    "information-dense Overview that: (1) states the apparent domain and "
+                    "purpose, (2) describes the high-level organizational structure, (3) lists "
+                    "the most important files or directories and their roles. Then include "
+                    "(where applicable): Architecture summary, Tech stack, Common dev commands. "
+                    "Always include a 'For AI' section with guidance for Edit/Plan/Chat modes. "
+                    "Use ## Markdown headers. Be concrete — avoid generic filler text. "
+                    "Base everything strictly on the files shown."
+                )
+                _init_text: str | None = None
+                try:
+                    _init_text, _, _ = await asyncio.wait_for(
+                        _cr(
+                            adapter,
+                            messages=[
+                                _RM(role="system", content=_init_prompt),
+                                _RM(role="user", content=f"Project context:\n{ledger}{_extra_ctx}"),
+                            ],
+                        ),
+                        timeout=60.0,
+                    )
+                except asyncio.TimeoutError:
+                    console.print("[yellow]LLM timed out — writing structured template.[/yellow]")
+                except Exception as _e:
+                    console.print(f"[yellow]LLM unavailable ({_e}) — writing structured template.[/yellow]")
+
+                if _init_text:
+                    _init_path.write_text(_init_text.strip(), encoding="utf-8")
+                else:
+                    # ── Structured fallback — dynamic analysis of actual files ──
+                    _stamp = _dt.now().strftime("%Y-%m-%d")
+                    _run_cmd = _entry_str if _entry_str else f"python -m {_name_str.lower()}"
+                    _skip_set = {".git", "__pycache__", "node_modules", ".venv", "venv",
+                                 ".mypy_cache", ".ruff_cache", "dist", "build", ".codii",
+                                 ".pytest_cache", ".eggs"}
+                    _file_types: dict[str, int] = {}
+                    for _fp2 in workspace.rglob("*"):
+                        if _fp2.is_file() and not any(s in _fp2.parts for s in _skip_set):
+                            _e = _fp2.suffix.lower() or "(no ext)"
+                            _file_types[_e] = _file_types.get(_e, 0) + 1
+                    _total_files = sum(_file_types.values())
+                    _top_types = sorted(_file_types.items(), key=lambda x: -x[1])[:4]
+                    _type_summary = ", ".join(f"{c} `{e}`" for e, c in _top_types)
+                    _has_py = ".py" in _file_types
+                    _has_js = ".js" in _file_types or ".ts" in _file_types
+                    _has_rs = ".rs" in _file_types
+                    _lang = ("Python" if _has_py
+                             else "JavaScript/TypeScript" if _has_js
+                             else "Rust" if _has_rs
+                             else "mixed or unknown type")
+                    _overview = (
+                        f"{_name_str} is a workspace with {_total_files} file(s) "
+                        f"(primarily {_lang}). Dominant file types: {_type_summary}. "
+                        "Review the file tree below for structure details."
+                    )
+                    _init_path.write_text(
+                        f"# {_name_str}\n\n"
+                        f"> Generated {_stamp} by `/init`. Edit to keep current.\n\n"
+                        f"## Overview\n\n{_overview}\n\n"
+                        f"## Structure\n\n```\n{_tree_str}\n```\n\n"
+                        f"## Tech Stack\n\n"
+                        f"{_deps_str if _deps_str else 'See project files for dependencies.'}\n\n"
+                        f"## Development Commands\n\n"
+                        f"- `{_run_cmd}` — launch\n"
+                        f"- `pytest` — run tests (if applicable)\n\n"
+                        f"## For Codii (AI Instructions)\n\n"
+                        f"- **Chat**: base answers only on indexed source files; say so if unsure.\n"
+                        f"- **Edit**: read a file before writing it.\n"
+                        f"- **Plan**: produce a numbered step-list before executing.\n",
+                        encoding="utf-8",
+                    )
+                console.print(f"[green]Written: {_init_path.name}[/green]")
+                _record_cmd(stripped, f"Generated {_init_path.name}.")
+                continue
+
+            if stripped == "/chat":
+                _echo_user_cmd(stripped)
+                _prev_mode = session.mode
+                session.mode = "chat"
+                console.print("[dim]Chat mode. Ask anything about the project.[/dim]")
+                if _prev_mode in ("edit", "auto"):
+                    session.add_message(RequestMessage(role="user", content="[Mode switch: Edit → Chat]"))
+                    session.add_message(RequestMessage(role="assistant", content=(
+                        "Switching to Chat mode. I'll answer questions without editing files."
+                    )))
+                _record_cmd(stripped, "Switched to Chat mode.")
+                continue
+
+            if stripped == "/index":
+                _echo_user_cmd(stripped)
+                console.print("[dim]Analyzing file importance…[/dim]")
+                _chat_snapshot = await _build_chat_snapshot()
+                _file_count = _chat_snapshot.count("### ")
+                _snap_tokens = _estimate_tokens(_chat_snapshot)
+                console.print(
+                    f"[dim]Re-indexed {_file_count} key file(s) "
+                    f"(~{_snap_tokens // 1000}k tokens).[/dim]"
+                )
+                if session.mode != "chat":
+                    session.mode = "chat"
+                    console.print("[dim]Switched to Chat mode.[/dim]")
+                _record_cmd(stripped, f"Re-indexed {_file_count} file(s).")
                 continue
 
             transcript.write_event("user_message", {"content": stripped})
@@ -1535,6 +2116,9 @@ async def run_session(
             elif session.mode in ("plan", "execute"):
                 _echo_color = "#4a9eff"
                 _echo_prefix = "⏸ plan"
+            elif session.mode == "chat":
+                _echo_color = "#5fb45a"
+                _echo_prefix = "💬 chat"
             else:
                 _echo_color = "#888888"
                 _echo_prefix = "❯"
@@ -1559,6 +2143,9 @@ async def run_session(
 
             elif session.mode == "execute":
                 await _run_execute_step()
+
+            elif session.mode == "chat":
+                await _run_chat_turn(stripped)
 
             else:
                 # auto or edit: full free-form TAOR
