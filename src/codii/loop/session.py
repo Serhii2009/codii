@@ -3,8 +3,14 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from codii.connection.base import RequestMessage
+
+if TYPE_CHECKING:
+    from codii.loop.plan_state import PlanState
+
+_ACTION_LOG_MAX = 20
 
 
 class Session:
@@ -19,26 +25,21 @@ class Session:
         self.workspace = workspace
         self.turn_count = 0
         self.history: list[RequestMessage] = []
-        self.reads_this_session: set[Path] = set()  # for archetype 1 detection
-        self.feature_ledger: str = ""
-        self.pending_injections: list[str] = []  # archetype corrections to prepend next turn
-        self.auto_mode: bool = auto_mode  # skip confirmation prompts when True
-        self.is_subagent: bool = is_subagent  # prevents subagent recursion
-        self.compaction_cooldown: int = 0  # turns remaining before compaction re-enables
-        self.recent_writes: list[Path] = []  # for auto-mode self-verification
-        # Mode system
-        self.mode: str = "auto"  # "auto" | "plan" | "execute" | "edit"
-        # Plan execution state
-        self.plan_steps: list[str] = []
-        self.plan_step_status: list[str] = []  # "pending" | "active" | "completed"
-        self.active_plan_step: int = 0
-        self.plan_todo_ids: list[str] = []  # parallel todo UUIDs per plan step
-        # Edit mode scope
+        self.reads_this_session: set[Path] = set()
+        self.ledger: str = ""
+        self.pending_injections: list[str] = []
+        self.auto_mode: bool = auto_mode
+        self.is_subagent: bool = is_subagent
+        self.compaction_cooldown: int = 0
+        self.recent_writes: list[Path] = []
+        self.mode: str = "auto"  # "auto" | "plan" | "edit" | "chat"
         self.edit_scope: set[Path] = set()
-        # Tier adaptation tracking
-        self.consecutive_clean_calls: int = 0
-        self.consecutive_malformed_calls: int = 0
-        self.tier_promoted_this_session: bool = False
+        self.action_log: list[str] = []
+        self.plan_state: "PlanState | None" = None
+        # Set to True once chat mode has built a full codebase summary
+        self.chat_indexed: bool = False
+        # The cached codebase summary built by chat mode — reused by edit/plan modes
+        self.chat_summary: str = ""
 
     @property
     def session_dir(self) -> Path:
@@ -52,7 +53,9 @@ class Session:
         self.history.append(msg)
 
     def add_injection(self, text: str) -> None:
-        self.pending_injections.append(text)
+        """Enqueue an injection message; silently deduplicates identical entries."""
+        if text not in self.pending_injections:
+            self.pending_injections.append(text)
 
     def consume_injections(self) -> str | None:
         """Return pending injection text and clear it, or None if empty."""
@@ -61,3 +64,24 @@ class Session:
         combined = "\n\n".join(self.pending_injections)
         self.pending_injections.clear()
         return combined
+
+    def record_action(self, tool_name: str, arguments: dict, output: str | None = None) -> None:
+        """Append a successful tool call to the action log (max 20 entries)."""
+        if tool_name == "read_file":
+            path = arguments.get("path", "?")
+            line_count = (output or "").count("\n") + 1 if output else "?"
+            entry = f"[READ] {path} ({line_count} lines)"
+        elif tool_name == "write_file":
+            entry = f"[CREATED] {arguments.get('path', '?')}"
+        elif tool_name == "edit_file":
+            entry = f"[EDITED] {arguments.get('path', '?')}"
+        elif tool_name == "bash":
+            cmd_short = (arguments.get("command") or "")[:60]
+            entry = f"[RAN] {cmd_short}"
+        elif tool_name == "list_dir":
+            entry = f"[LISTED] {arguments.get('path', '.')}"
+        else:
+            return
+        self.action_log.append(entry)
+        if len(self.action_log) > _ACTION_LOG_MAX:
+            self.action_log = self.action_log[-_ACTION_LOG_MAX:]

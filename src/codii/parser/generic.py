@@ -33,6 +33,14 @@ _TRAILING_TAG_RE = re.compile(r"\s*</[a-zA-Z_][a-zA-Z0-9_]*>\s*$")
 # JSON object extraction
 _JSON_OBJECT_RE = re.compile(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)?\}", re.DOTALL)
 
+# Detects structural markers of a tool-call ATTEMPT (not just keywords).
+# Prevents pure code blocks from being flagged as repair_failed.
+_TOOL_ATTEMPT_RE = re.compile(
+    r'<(?:tool|invoke)\s+name='          # XML: <tool name= or <invoke name=
+    r'|"name"\s*:\s*"[a-z][a-z0-9_]+'   # JSON: "name": "snake_case_name"
+    r'|```tool_code'                      # Gemma 3 tool_code block
+)
+
 
 class GenericParser:
     """
@@ -98,12 +106,11 @@ class GenericParser:
             )
             return [tc3]
 
-        # Only signal repair failure if the text actually contained tool-call-like patterns
-        # (JSON braces, XML tags, code fences). Plain text responses return empty list.
-        has_tool_signal = bool(
-            re.search(r"[{<`]", text)
-            and re.search(r"(tool|function|invoke|name|command|path)", text, re.IGNORECASE)
-        )
+        # Only signal repair failure if text contained structural markers of a tool-call
+        # ATTEMPT: XML <tool> tags, JSON "name": "snake_case", or tool_code fences.
+        # Plain code blocks, prose, and Python output must NOT trigger this — they are
+        # text responses, not failed tool attempts, and must not drive tier demotion.
+        has_tool_signal = bool(_TOOL_ATTEMPT_RE.search(text))
         if has_tool_signal:
             failed_trace = RepairTrace()
             failed_trace.fail()

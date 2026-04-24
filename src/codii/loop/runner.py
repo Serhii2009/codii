@@ -23,17 +23,8 @@ from codii.connection.base import (
 from codii.context.ledger import initialize_ledger
 from codii.decisions.logger import DecisionLogger
 from codii.fingerprint.schema import CapabilityFingerprint
-from codii.loop.archetypes import (
-    build_circuit_break_injection,
-    build_overhelp_injection,
-    build_reground_injection,
-    check_context_pollution,
-    check_empty_read,
-    check_fragile_execution,
-    check_over_helpfulness,
-    check_premature_action,
-)
 from codii.loop.circuit_breaker import CircuitBreaker
+from codii.loop.core import AgentCore
 from codii.loop.session import Session
 from codii.parser.base import ParsedToolCall
 from codii.parser.dispatch import get_parser
@@ -55,6 +46,15 @@ console = Console()
 _TOOL_INTENT_RE = re.compile(
     r"\b(i will|i'll|i can|i would|let me|i'm going to|going to)\b.{0,80}"
     r"\b(write|create|edit|run|call|use|execute|read)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# Detects when the model asks the user to provide file content instead of reading it.
+_ASKS_FOR_FILE_RE = re.compile(
+    r"(please|can you|could you|would you).{0,80}(provide|share|give|send|show|paste).{0,80}"
+    r"(content|file|code|source|the .{0,20}file)"
+    r"|i.{0,20}need.{0,60}(content|the file|source|code)"
+    r"|provide.{0,40}(content|file|code)",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -108,9 +108,11 @@ def _tool_map() -> dict[str, Tool]:
     return {t.name: t for t in _ALL_TOOLS}
 
 
-def _select_tools(scaffolding: ScaffoldingConfig) -> list[Tool]:
+def _select_tools(scaffolding: ScaffoldingConfig, *, native_override: bool = False) -> list[Tool]:
     tools: list[Tool] = list(_ALL_TOOLS)
-    if scaffolding.max_tools_exposed is not None:
+    # native_tool_calling models always get the full tool set regardless of tier.
+    # max_tools_exposed only limits prompt-engineered tiers (XML/JSON in system prompt).
+    if not native_override and scaffolding.max_tools_exposed is not None:
         tools = tools[: scaffolding.max_tools_exposed]
     return tools
 
@@ -140,13 +142,11 @@ def _build_system_prompt(
 ) -> str:
     base = scaffolding.system_prompt_template
 
-    tool_section = ""
-    if scaffolding.tool_format == "prompt_engineered":
-        tool_section = "\n\n" + _tool_defs_as_text(tools)
-
+    # prompt_engineered templates (tier2/tier3) already embed tool docs in their
+    # own format; appending _tool_defs_as_text creates contradictory duplicates.
     ledger_section = f"\n\n## Project context\n{ledger}" if ledger else ""
 
-    return base + tool_section + ledger_section
+    return base + ledger_section
 
 
 def _is_done(text: str, tool_calls: list[ParsedToolCall]) -> bool:
@@ -369,74 +369,6 @@ async def _ask_tool_confirm(tool_name: str, arg: str) -> bool:
     return state.selected == 0
 
 
-async def _ask_step_action(step_num: int, total: int) -> str:
-    """Keyboard prompt between plan steps. Returns 'continue', 'skip', or 'quit'."""
-    import sys as _sys
-    from prompt_toolkit import Application
-    from prompt_toolkit.key_binding import KeyBindings as _KB
-    from prompt_toolkit.layout import Layout
-    from prompt_toolkit.layout.containers import Window
-    from prompt_toolkit.layout.controls import FormattedTextControl
-    from prompt_toolkit.formatted_text import HTML
-
-    if not _sys.stdout.isatty():
-        return "continue"  # non-TTY: auto-continue (tests, CI)
-
-    options = ["continue", "skip", "quit"]
-    labels = {"continue": "[Enter] continue", "skip": "[s] skip", "quit": "[q] quit"}
-
-    class _State:
-        selected = 0
-
-    state = _State()
-
-    def _display():
-        parts = []
-        for i, opt in enumerate(options):
-            if i == state.selected:
-                parts.append(f"<b><ansicyan>❯ {labels[opt]}</ansicyan></b>")
-            else:
-                parts.append(f"  <ansiwhite>{labels[opt]}</ansiwhite>")
-        return HTML(f"  <b>▶ Step {step_num}/{total}</b>    " + "    ".join(parts))
-
-    kb = _KB()
-
-    @kb.add("right")
-    @kb.add("tab")
-    def _right(event):
-        state.selected = (state.selected + 1) % len(options)
-        event.app.invalidate()
-
-    @kb.add("left")
-    @kb.add("s-tab")
-    def _left(event):
-        state.selected = (state.selected - 1) % len(options)
-        event.app.invalidate()
-
-    @kb.add("enter")
-    def _confirm(event):
-        event.app.exit()
-
-    @kb.add("s")
-    def _skip(event):
-        state.selected = 1
-        event.app.exit()
-
-    @kb.add("q")
-    @kb.add("escape")
-    @kb.add("c-c")
-    def _quit(event):
-        state.selected = 2
-        event.app.exit()
-
-    control = FormattedTextControl(_display, focusable=True)
-    layout = Layout(Window(content=control), focused_element=control)
-    app = Application(layout=layout, key_bindings=kb, full_screen=False)
-    await app.run_async()
-    console.print()
-    return options[state.selected]
-
-
 async def _collect_response(
     adapter: BackendAdapter,
     messages: list[RequestMessage],
@@ -621,10 +553,13 @@ _PLAN_TRIGGERS_RE = re.compile(
 _PLAN_STEP_RE = re.compile(r"^\s*(\d+)[.)]\s+(.+)", re.MULTILINE)
 
 _PLANNER_SYSTEM = (
-    "You are a planning agent. Given a coding task, produce a numbered execution plan.\n"
-    "For each step, write: step number, a short description, and which files it will touch.\n"
-    "Format: numbered list like '1. Description (files: foo.py, bar.py)'\n"
-    "Do not execute anything. Plan only. Return the plan and nothing else."
+    "You are a planning agent. Given a coding task, write a clear implementation strategy "
+    "as 2–4 natural-language paragraphs — describe the approach, key design decisions, and "
+    "tradeoffs. Do NOT list individual file edits.\n\n"
+    "After your strategy, add a section titled '## Steps' containing 3–7 numbered "
+    "implementation steps for sequential agent execution. Each step must describe one "
+    "meaningful, self-contained chunk of work (not a single line or trivial edit).\n\n"
+    "Do not write code. Do not execute anything. Return strategy and steps only."
 )
 
 _CHAT_SYSTEM = (
@@ -642,16 +577,24 @@ _CHAT_SYSTEM = (
     "  but respect the developer's intent.\n"
     "- Do NOT edit, write, or create files. Confine yourself to analysis, explanation, "
     "  and advice.\n"
-    "- CRITICAL — SOURCE GROUNDING: When this system prompt contains a '## Project source files' "
-    "  section, it holds the actual indexed source code for this session and is your "
-    "  authoritative reference for every turn. "
-    "  Base every answer EXCLUSIVELY on what is shown there — do NOT invent, assume, or "
-    "  hallucinate functions, classes, tools, or features absent from that code. "
-    "  If something is not visible, say 'I don\\'t see that in the provided files'.\n"
+    "- SOURCE GROUNDING: You have two read-only tools: read_file and list_dir. "
+    "  Read the relevant file(s) before answering questions about specific code — never guess. "
+    "  Read each file exactly once per question; do NOT re-read a file you already read. "
+    "  Once you have enough context, write your complete answer in text immediately. "
+    "  Do not call any more tools after you start writing your answer.\n"
+    "- A file index is shown below (filenames and line counts). Use it to locate what to read.\n"
     "- Do NOT use LaTeX math notation ($ or $$). Write any mathematical content in "
     "  plain English or as a code comment.\n"
     "- Keep your tone conversational but precise.\n"
     "- If a question is ambiguous, ask one focused clarifying question."
+)
+
+# Used after _build_chat_summary() succeeds — no tool instructions, answer from context only
+_CHAT_SYSTEM_INDEXED = (
+    "You are an expert pair programmer embedded in a terminal coding tool called Codii.\n"
+    "A full codebase summary is provided below. Answer all questions directly from it.\n"
+    "Do NOT call any tools. Respond in Markdown with headers and code blocks.\n"
+    "Be specific and precise. If the summary lacks the information needed, say so explicitly.\n"
 )
 
 _MODE_CYCLE: dict[str, str] = {"edit": "plan", "plan": "chat", "chat": "edit", "auto": "edit"}
@@ -699,9 +642,6 @@ class SlashCompleter:
             yield completion
 
 
-def _should_plan(user_input: str) -> bool:
-    stripped = user_input.strip()
-    return stripped.startswith("/plan") or bool(_PLAN_TRIGGERS_RE.search(stripped))
 
 
 async def _generate_plan(
@@ -981,10 +921,18 @@ async def run_session(
 
     # Initialize ledger
     ledger = initialize_ledger(workspace)
-    session.feature_ledger = ledger
+    session.ledger = ledger
 
-    tools = _select_tools(scaffolding)
-    tool_defs = _build_tool_defs(tools) if scaffolding.tool_format == "native_json" else None
+    _native = fp.capabilities.native_tool_calling
+    tools = _select_tools(scaffolding, native_override=_native)
+    # Always build native tool defs for models that support native tool calling.
+    # The old guard (only for native_json tier) meant demotion silently dropped all
+    # tool definitions — leaving edit_file, write_file, bash unreachable.
+    tool_defs = (
+        _build_tool_defs(tools)
+        if _native or scaffolding.tool_format == "native_json"
+        else None
+    )
     system_prompt = _build_system_prompt(scaffolding, tools, ledger)
     parser = get_parser(scaffolding.parser_key)
 
@@ -1022,7 +970,7 @@ async def run_session(
         def _mode_color() -> str:
             if session.mode == "edit":
                 return "fg:#e07a30"
-            if session.mode in ("plan", "execute"):
+            if session.mode == "plan":
                 return "fg:#4a9eff"
             if session.mode == "chat":
                 return "fg:#5fb45a"
@@ -1035,8 +983,6 @@ async def run_session(
                 return " ⏸ plan (shift+tab to cycle modes) "
             if session.mode == "chat":
                 return " 💬 chat (shift+tab to cycle modes) "
-            if session.mode == "execute" and session.plan_steps:
-                return f" ▶ {session.active_plan_step + 1}/{len(session.plan_steps)} "
             return " codii (shift+tab to cycle modes) "
 
         # Single-keypress confirmation session
@@ -1191,268 +1137,60 @@ async def run_session(
 
         # ── Nested session functions (closures over outer scope) ───────────────
 
+        core: AgentCore | None = None  # forward reference for _adapt_scaffolding
+
         def _adapt_scaffolding(new_tier: int) -> None:
             """Rebuild scaffolding/tools/prompt/parser for new_tier in-place."""
             nonlocal scaffolding, tools, tool_defs, system_prompt, parser
             fp_copy = fp.model_copy(deep=True)
             fp_copy.user_overrides["tier"] = new_tier
             scaffolding = select_scaffolding(fp_copy, backend=fp.backend)
-            tools = _select_tools(scaffolding)
-            tool_defs = _build_tool_defs(tools) if scaffolding.tool_format == "native_json" else None
+            tools = _select_tools(scaffolding, native_override=fp.capabilities.native_tool_calling)
+            # Preserve native tool defs through demotion — tier changes the prompt/parser
+            # strategy but must never drop tools from the API call for native-capable models.
+            tool_defs = (
+                _build_tool_defs(tools)
+                if fp.capabilities.native_tool_calling or scaffolding.tool_format == "native_json"
+                else None
+            )
             system_prompt = _build_system_prompt(scaffolding, tools, ledger)
             parser = get_parser(scaffolding.parser_key)
+            if core is not None:
+                core.update_scaffolding(
+                    scaffolding, {t.name: t for t in tools}, tool_defs, parser
+                )
+
+        async def _subagent_fn(agent_name: str, task: str) -> Any:
+            return await _run_subagent(
+                agent_name=agent_name,
+                task=task,
+                adapter=adapter,
+                scaffolding=scaffolding,
+                workspace=workspace,
+                parent_session=session,
+                decision_logger=decision_logger,
+            )
+
+        core = AgentCore(
+            adapter=adapter,
+            session=session,
+            scaffolding=scaffolding,
+            tool_map={t.name: t for t in tools},
+            tool_defs=tool_defs,
+            parser=parser,
+            decision_logger=decision_logger,
+            transcript=transcript,
+            console=console,
+            confirm_fn=_ask_tool_confirm,
+            collect_response_fn=_collect_response,
+            adapt_scaffolding_fn=_adapt_scaffolding,
+            run_subagent_fn=_subagent_fn,
+            fp=fp,
+        )
 
         async def _run_taor_turn(task: str) -> None:
-            """Execute one TAOR cycle for the given task string."""
-            nonlocal scaffolding, tools, tool_defs, system_prompt, parser
-            session.add_message(RequestMessage(role="user", content=task))
-            session.turn_count += 1
-            turn_tool_names: list[str] = []
-            reprompt_count = 0
-            _turn_malformed = False
-
-            while True:
-                messages = [RequestMessage(role="system", content=system_prompt)]
-
-                injection = session.consume_injections()
-                history = list(session.history)
-                if injection and history:
-                    history[-1] = RequestMessage(
-                        role=history[-1].role,
-                        content=injection + "\n\n" + history[-1].content,
-                    )
-                messages.extend(history)
-
-                status_text = ["thinking..."]
-                streamed_text: list[str] = []
-                think_delim = fp.capabilities.reasoning_support.delimiter
-
-                from rich.spinner import Spinner as _Spinner
-                with Live(
-                    _Spinner("dots", text="thinking…", style="dim"),
-                    console=console,
-                    refresh_per_second=16,
-                ) as live:
-                    try:
-                        text, raw_tool_calls = await _collect_response(
-                            adapter, messages, tool_defs, status_text,
-                            streamed_text=streamed_text,
-                            live=live,
-                            think_delimiter=think_delim,
-                        )
-                    except asyncio.CancelledError:
-                        break
-                    except Exception as e:
-                        console.print(f"[red]Connection error: {e}[/red]")
-                        break
-
-                transcript.write_event("response_complete", {
-                    "text": text[:2000],
-                    "tool_call_count": len(raw_tool_calls),
-                })
-
-                parsed_calls: list[ParsedToolCall] = []
-                repair_failed = False
-                if raw_tool_calls:
-                    import uuid as _uuid
-                    for tc in raw_tool_calls:
-                        parsed_calls.append(ParsedToolCall(
-                            id=tc.id or str(_uuid.uuid4()),
-                            name=tc.name,
-                            arguments=tc.arguments,
-                        ))
-                    decision_logger.log("parser_dispatch", {"method": "native", "count": len(parsed_calls)})
-                else:
-                    raw_parsed = parser.parse(text, tool_defs or [])
-                    repair_failed = any(c.name == "__repair_failed__" for c in raw_parsed)
-                    parsed_calls = [c for c in raw_parsed if c.name != "__repair_failed__"]
-                    _seen: set[tuple[str, frozenset]] = set()
-                    _deduped: list[ParsedToolCall] = []
-                    for _c in parsed_calls:
-                        _key = (_c.name, frozenset(
-                            (k, v) for k, v in _c.arguments.items()
-                            if isinstance(v, (str, int, float, bool))
-                        ))
-                        if _key not in _seen:
-                            _seen.add(_key)
-                            _deduped.append(_c)
-                    parsed_calls = _deduped
-
-                    if parsed_calls:
-                        decision_logger.log("parser_dispatch", {
-                            "method": "text_parse",
-                            "parser": scaffolding.parser_key,
-                            "count": len(parsed_calls),
-                        })
-                    elif repair_failed:
-                        _turn_malformed = True
-                        decision_logger.log("repair", {
-                            "type": "all_strategies_failed",
-                            "parser": scaffolding.parser_key,
-                            "snippet": text[:120],
-                        })
-
-                if not parsed_calls:
-                    needs_reprompt = (
-                        (_looks_like_tool_description(text) or repair_failed)
-                        and reprompt_count < 2
-                    )
-                    if needs_reprompt:
-                        _turn_malformed = True
-                        reprompt_count += 1
-                        reprompt_type = "parse_failure" if repair_failed else "tool_description_without_call"
-                        decision_logger.log("repair", {
-                            "type": reprompt_type,
-                            "reprompt": reprompt_count,
-                            "snippet": text[:120],
-                        })
-                        if reprompt_count >= 2:
-                            format_hint = (
-                                "Your tool call could not be parsed after multiple attempts. "
-                                "You MUST use this EXACT XML format — no other format will work:\n"
-                                "<tool name=\"read_file\">\n"
-                                "<parameter name=\"path\">src/main.py</parameter>\n"
-                                "</tool>\n\n"
-                                "<tool name=\"write_file\">\n"
-                                "<parameter name=\"path\">output.py</parameter>\n"
-                                "<parameter name=\"content\">print('hello')</parameter>\n"
-                                "</tool>\n\n"
-                                "<tool name=\"bash\">\n"
-                                "<parameter name=\"command\">python -m pytest</parameter>\n"
-                                "</tool>\n"
-                                f"Available tools: {', '.join(sorted(tool_map.keys()))}"
-                            )
-                        else:
-                            format_hint = (
-                                "You described using a tool but did not call it in a parseable format. "
-                                "Use this exact XML format:\n"
-                                "<tool name=\"write_file\">\n"
-                                "<parameter name=\"path\">hello.py</parameter>\n"
-                                "<parameter name=\"content\">print(\"Hello World\")</parameter>\n"
-                                "</tool>"
-                            )
-                        session.add_message(RequestMessage(role="assistant", content=text))
-                        session.add_message(RequestMessage(role="user", content=format_hint))
-                        continue
-                    session.add_message(RequestMessage(role="assistant", content=text))
-                    break
-
-                session.add_message(RequestMessage(role="assistant", content=text))
-
-                tool_results_content: list[str] = []
-                for call in parsed_calls:
-                    turn_tool_names.append(call.name)
-                    status_text[0] = f"running {call.name}..."
-                    _path_arg = call.arguments.get("path", "")
-                    _cmd_arg = call.arguments.get("command", "")
-                    _short = _path_arg or (_cmd_arg[:40] if _cmd_arg else "")
-                    _call_display = f"{call.name}({_short})" if _short else call.name
-
-                    console.print(f"  [dim]→ {_call_display}[/dim]")
-
-                    transcript.write_event("tool_call", {
-                        "name": call.name,
-                        "arguments": call.arguments,
-                        "call_id": call.id,
-                    })
-
-                    result = await _execute_tool(
-                        call, tool_map, session, decision_logger, circuit_breaker,
-                        status_text, confirm_session_obj,
-                        adapter=adapter, scaffolding=scaffolding,
-                    )
-
-                    transcript.write_event("tool_result", {
-                        "call_id": call.id,
-                        "success": result.success,
-                        "output": (result.output or "")[:500],
-                        "error": result.error,
-                    })
-
-                    if result.success:
-                        _res = {
-                            "write_file": f"Written: {_path_arg}",
-                            "read_file": f"Read: {_path_arg} ({(result.output or '').count(chr(10)) + 1} lines)",
-                            "list_dir": f"Listed: {_path_arg} ({len((result.output or '').splitlines())} entries)",
-                            "bash": "Exit 0",
-                        }.get(call.name, (result.output or "").strip()[:50].replace("\n", " "))
-                        console.print(f"  [green]✓[/green] [dim]{_res}[/dim]")
-                        if call.name == "write_file":
-                            raw_p = call.arguments.get("path")
-                            if raw_p:
-                                resolved_p = (session.workspace / raw_p).resolve()
-                                session.record_read(resolved_p)
-                                session.recent_writes.append(resolved_p)
-                            session.add_injection(
-                                "File written successfully. The task is complete. "
-                                "Do not write this file again. "
-                                "Respond with a brief confirmation and stop."
-                            )
-                    else:
-                        err_preview = (result.error or "")[:60]
-                        console.print(f"  [red]✗[/red] [dim]{err_preview}[/dim]")
-
-                    tool_results_content.append(
-                        f"Tool: {call.name}\nResult: {'OK' if result.success else 'ERROR'}\n"
-                        f"{result.output or result.error or ''}"
-                    )
-
-                    if (
-                        not result.success
-                        and call.name == "bash"
-                        and "appears to be an interactive program" in (result.error or "")
-                    ):
-                        session.add_injection(
-                            "The program is interactive and cannot be run automatically. "
-                            "Instead, verify it was created correctly by reading the file "
-                            "and checking its structure. Use read_file to confirm the "
-                            "content is complete and syntactically correct."
-                        )
-
-                    empty_msg = check_empty_read(call, result)
-                    if empty_msg:
-                        session.add_injection(empty_msg)
-                        decision_logger.log("intervention", {"archetype": 2, "path": call.arguments.get("path")})
-
-                session.add_message(RequestMessage(
-                    role="tool",
-                    content="\n\n---\n\n".join(tool_results_content),
-                ))
-
-                if check_context_pollution(session, turn_tool_names, None):
-                    session.add_injection(build_reground_injection("the current task"))
-                    decision_logger.log("intervention", {"archetype": 3})
-
-                if _is_done(text, parsed_calls):
-                    if session.auto_mode:
-                        await _auto_verify(session, tool_map, decision_logger)
-                    break
-
-            # ── Tier adaptation after each TAOR turn ──────────────────────────
-            if _turn_malformed:
-                session.consecutive_clean_calls = 0
-                session.consecutive_malformed_calls += 1
-                if session.consecutive_malformed_calls >= 3 and scaffolding.tier < 3:
-                    old_tier = scaffolding.tier
-                    _adapt_scaffolding(old_tier + 1)
-                    session.consecutive_malformed_calls = 0
-                    decision_logger.log("tier_adapt", {"event": "demote", "from": old_tier, "to": scaffolding.tier})
-                    console.print(f"[dim]Scaffolding demoted to tier {scaffolding.tier} after repeated parse failures.[/dim]")
-            else:
-                session.consecutive_malformed_calls = 0
-                session.consecutive_clean_calls += 1
-                if (
-                    session.consecutive_clean_calls >= 20
-                    and not session.tier_promoted_this_session
-                    and scaffolding.tier > 1
-                ):
-                    old_tier = scaffolding.tier
-                    _adapt_scaffolding(old_tier - 1)
-                    session.consecutive_clean_calls = 0
-                    session.tier_promoted_this_session = True
-                    decision_logger.log("tier_adapt", {"event": "promote", "from": old_tier, "to": scaffolding.tier})
-                    console.print(f"[dim]Scaffolding promoted to tier {scaffolding.tier} after sustained clean calls.[/dim]")
-
+            """Thin wrapper — delegates to AgentCore."""
+            await core.run_turn(task)
         async def _rank_workspace_files(max_ranked: int = 40) -> list[Path]:
             """Return workspace files ordered by LLM-assessed importance, falling back to heuristics."""
             from codii.connection.base import collect_response as _cr, RequestMessage as _RM
@@ -1514,129 +1252,104 @@ async def run_session(
                     return (0 if high else 1, p.stat().st_size)
                 return sorted(all_files, key=_rank_key)
 
-        async def _build_chat_snapshot() -> str:
-            """LLM-ranked codebase snapshot for chat context — adapts to any folder type."""
-            caps = fp.effective_capabilities()
-            cap_tokens = (caps.effective_context_tokens
-                          or fp.capabilities.claimed_context_tokens or 32000)
-            budget = int(cap_tokens * 0.25)
-            # Cap per file so no single large file consumes the entire budget.
-            # With budget=8k this gives 2k per file, leaving room for many files.
-            per_file_cap = max(500, budget // 4)
+        async def _build_chat_summary() -> str:
+            """Read the most important project files and return their content as a summary.
 
-            ranked_files = await _rank_workspace_files(max_ranked=50)
-
-            parts: list[str] = []
+            The summary is cached once and reused for all chat answers — no further
+            tool calls are needed after this runs.
+            """
+            ranked_files = await _rank_workspace_files(max_ranked=20)
+            parts: list[str] = ["## Codebase Summary\n"]
+            char_budget = 24_000  # ~6k tokens
             used = 0
-            _added: set[Path] = set()
+            seen: set[Path] = set()
 
             for path in ranked_files:
-                if used >= budget:
-                    break
                 resolved = path.resolve()
-                if resolved in _added:
-                    continue
+                if resolved in seen or used >= char_budget:
+                    break
+                seen.add(resolved)
                 try:
                     content = path.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     continue
-                remaining = budget - used
-                tokens = _estimate_tokens(content)
-                effective_cap = min(per_file_cap, remaining)
-                if tokens > effective_cap:
-                    content = content[: effective_cap * 4] + "\n… [truncated]"
-                    tokens = effective_cap
+                session.record_read(path)
                 try:
-                    rel = path.relative_to(workspace)
+                    rel = str(path.relative_to(workspace))
                 except ValueError:
-                    rel = path
-                ext = path.suffix.lstrip(".")
-                parts.append(f"### {rel}\n```{ext}\n{content}\n```")
-                used += tokens
-                _added.add(resolved)
+                    rel = str(path)
 
-            return "\n\n".join(parts)
+                file_lines = content.splitlines()
+                total = len(file_lines)
+                snippet = "\n".join(file_lines[:150])
+                suffix = path.suffix.lstrip(".") or "txt"
+                entry = f"\n### {rel} ({total} lines)\n```{suffix}\n{snippet}\n```\n"
+
+                if used + len(entry) > char_budget:
+                    remaining = char_budget - used
+                    parts.append(entry[:remaining])
+                    break
+
+                parts.append(entry)
+                used += len(entry)
+
+            return "".join(parts)
 
         async def _run_chat_turn(task: str) -> None:
-            """Conversational exchange in chat mode — no tool execution."""
+            """Chat mode — two phases:
+            1. First call: read project files once, cache a comprehensive summary.
+            2. Subsequent calls: answer directly from the cached summary, no tools.
+            """
             nonlocal _chat_snapshot
             if _chat_snapshot is None:
                 console.print(
-                    "[dim]Chat mode will analyze file importance and index the most relevant "
-                    "files from this workspace to give context-aware answers. This reads files "
-                    f"once and may use ~25% of the context window ({fp.model}).[/dim]"
+                    f"[dim]Chat mode will read your project files to build a codebase summary "
+                    f"({fp.model}). This happens once.[/dim]"
                 )
                 try:
                     _consent = (await _simple_ps.prompt_async("Proceed? (y/n): ")).strip().lower()
                 except (KeyboardInterrupt, EOFError):
                     _consent = "n"
-                if _consent in ("y", "yes", ""):  # Enter alone = default yes
-                    console.print("[dim]Analyzing file importance…[/dim]")
-                    _chat_snapshot = await _build_chat_snapshot()
-                    _file_count = _chat_snapshot.count("### ")
-                    _snap_tokens = _estimate_tokens(_chat_snapshot)
+                if _consent in ("y", "yes", ""):
+                    console.print("[dim]Reading project files…[/dim]")
+                    _chat_snapshot = await _build_chat_summary()
+                    session.chat_summary = _chat_snapshot
+                    session.chat_indexed = True
+                    import re as _re_fc
+                    file_count = len(_re_fc.findall(r'^### .+ \(\d+ lines\)$', _chat_snapshot, _re_fc.MULTILINE))
+                    snap_tokens = _estimate_tokens(_chat_snapshot)
                     console.print(
-                        f"[dim]Indexed {_file_count} key file(s) "
-                        f"(~{_snap_tokens // 1000}k tokens).[/dim]"
+                        f"[dim]Summarized {file_count} file(s) "
+                        f"(~{max(snap_tokens // 1000, 1)}k tokens cached).[/dim]"
                     )
                 else:
-                    console.print("[dim]Skipped. Chat answers will rely on the project ledger only.[/dim]")
-                    _chat_snapshot = ""  # empty string = declined; won't prompt again
+                    console.print("[dim]Skipped. Chat will read files on demand.[/dim]")
+                    _chat_snapshot = ""
 
-            # Embed the snapshot in the system prompt so it is constant across
-            # every turn and the model always has it as its authoritative reference.
-            # Only the plain task is stored in session.history to keep history compact.
-            snapshot_section = (
-                "\n\n## Project source files\n\n" + _chat_snapshot
-            ) if _chat_snapshot else ""
-            ledger_section = f"\n\n## Project context\n{ledger}" if ledger else ""
-            chat_system = _CHAT_SYSTEM + snapshot_section + ledger_section
-            messages = (
-                [RequestMessage(role="system", content=chat_system)]
-                + list(session.history)
-                + [RequestMessage(role="user", content=task)]
-            )
-            status_text = ["thinking..."]
-            streamed_text: list[str] = []
-            from rich.spinner import Spinner as _Spinner
-            with Live(
-                _Spinner("dots", text="thinking…", style="dim"),
-                console=console,
-                refresh_per_second=16,
-            ) as live:
-                try:
-                    text, _tool_calls = await _collect_response(
-                        adapter, messages, None, status_text,
-                        streamed_text=streamed_text,
-                        live=live,
-                    )
-                except asyncio.CancelledError:
-                    return
-                except Exception as e:
-                    console.print(f"[red]Connection error: {e}[/red]")
-                    return
-            # Store only the plain task (no snapshot) so history stays compact.
-            session.add_message(RequestMessage(role="user", content=task))
-            if text:
-                session.add_message(RequestMessage(role="assistant", content=text))
+            if session.chat_indexed and _chat_snapshot:
+                # Phase 2: no tools — answer from cached summary
+                chat_system = _CHAT_SYSTEM_INDEXED + "\n\n" + _chat_snapshot
+            else:
+                # Fallback: use tools to read files on demand
+                ledger_section = f"\n\n## Project context\n{ledger}" if ledger else ""
+                chat_system = _CHAT_SYSTEM + ledger_section
+
+            await core.run_turn(task, mode="chat", system_override=chat_system)
 
         async def _run_plan_mode(user_input: str) -> None:
-            """Generate plan, show panel, await keyboard approval, create todos, switch to execute."""
+            """Generate plan, show approval UI, then execute via AgentCore (auto-approved)."""
             raw = user_input.lstrip("/plan").strip() or user_input
             console.print("[dim]Generating plan…[/dim]")
             steps = await _generate_plan(adapter, raw, system_prompt)
             if not steps:
                 console.print("[red]Could not generate a plan. Describe the task differently.[/red]")
+                session.mode = "auto"
                 return
 
-            # Single-step: skip approval UI, execute directly
             if len(steps) == 1:
                 console.print("[dim]Single-step task — executing directly.[/dim]")
-                session.plan_steps = steps
-                session.plan_step_status = ["active"]
-                session.active_plan_step = 0
-                session.plan_todo_ids = [""]
-                session.mode = "execute"
+                await core.run_turn(raw)
+                session.mode = "auto"
                 return
 
             plan_path = session.session_dir / "plan.md"
@@ -1650,11 +1363,10 @@ async def run_session(
                 if action == "approve":
                     console.print("[dim]Approved.[/dim]")
                     break
-
                 elif action == "reject":
-                    console.print("[dim]Plan rejected. Enter a new task:[/dim]")
+                    console.print("[dim]Plan rejected.[/dim]")
+                    session.mode = "auto"
                     return
-
                 elif action == "edit":
                     console.print("[dim]Entering edit mode — describe your changes:[/dim]")
                     mod_request = ""
@@ -1668,7 +1380,7 @@ async def run_session(
                         if not mod_request:
                             console.print("[dim]Describe your changes (cannot be empty):[/dim]")
                     if not mod_request:
-                        continue  # Ctrl+C during edit — re-show approval UI
+                        continue
                     console.print("[dim]Revising plan…[/dim]")
                     revised = await _generate_revised_plan(adapter, steps, mod_request)
                     if not revised:
@@ -1680,98 +1392,36 @@ async def run_session(
                     steps = revised
                     _write_plan_to_disk(steps, plan_path)
 
-            session.plan_steps = steps
-            session.plan_step_status = ["pending"] * len(steps)
-            session.active_plan_step = 0
-            if steps:
-                session.plan_step_status[0] = "active"
-
-            todo_tool = tool_map.get("todo")
-            session.plan_todo_ids = []
-            if todo_tool:
-                for step in steps:
-                    r = await todo_tool.execute({"action": "add", "description": step}, workspace)
-                    m = re.search(
-                        r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
-                        r.output or "",
-                    )
-                    session.plan_todo_ids.append(m.group() if m else "")
-            else:
-                session.plan_todo_ids = [""] * len(steps)
-
             decision_logger.log("tool_surface", {"event": "plan_approved", "steps": len(steps)})
-            session.mode = "execute"
-            console.print("[dim]Plan approved — press Enter to execute each step.[/dim]")
-            _render_plan_panel(session.plan_steps, session.plan_step_status, "Approved Plan")
+            _render_plan_panel(steps, ["pending"] * len(steps), "Approved Plan")
+            console.print("[dim]Executing plan…[/dim]")
 
-        async def _run_execute_step() -> None:
-            """Run the active plan step, advance progress, sync todos."""
-            idx = session.active_plan_step
-            if idx >= len(session.plan_steps):
-                console.print("[dim]All steps complete. Returning to auto mode.[/dim]")
-                session.mode = "auto"
-                return
+            # Attach plan state to session so the DCB can track and display progress.
+            from codii.loop.plan_state import PlanState
+            session.plan_state = PlanState(steps)
 
-            step_desc = session.plan_steps[idx]
-            total = len(session.plan_steps)
-            session.plan_step_status[idx] = "active"
-            _render_plan_panel(session.plan_steps, session.plan_step_status, f"Step {idx + 1}")
-
-            action = await _ask_step_action(idx + 1, total)
-            if action == "quit":
-                console.print("[dim]Exiting plan execution.[/dim]")
-                session.mode = "auto"
-                return
-            if action == "skip":
-                session.plan_step_status[idx] = "completed"
-                session.active_plan_step = idx + 1
-                nxt = session.active_plan_step
-                if nxt < len(session.plan_steps):
-                    session.plan_step_status[nxt] = "active"
-                _render_plan_panel(session.plan_steps, session.plan_step_status)
-                return
-
-            await _run_taor_turn(f"Execute this step: {step_desc}")
-
-            session.plan_step_status[idx] = "completed"
-            session.active_plan_step = idx + 1
-
-            todo_tool = tool_map.get("todo")
-            if todo_tool and idx < len(session.plan_todo_ids) and session.plan_todo_ids[idx]:
-                await todo_tool.execute(
-                    {"action": "complete", "id": session.plan_todo_ids[idx]}, workspace
-                )
-
-            nxt = session.active_plan_step
-            if nxt < len(session.plan_steps):
-                session.plan_step_status[nxt] = "active"
-
-            _render_plan_panel(session.plan_steps, session.plan_step_status)
+            # Build the plan into the prompt so it lives in conversation history.
+            # The DCB also renders the plan on every inner turn as a persistent state block.
+            # auto_approve=True because the user already gave consent above.
+            plan_text = "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1))
+            prefixed = (
+                f"Execute the following plan step by step. Complete ALL steps.\n\n"
+                f"<plan>\n{plan_text}\n</plan>\n\n"
+                f"Original task: {raw}"
+            )
+            await core.run_turn(prefixed, auto_approve=True)
+            session.plan_state = None
+            session.mode = "auto"
 
         async def _plan_edit_flow() -> None:
-            """Re-open plan editor; sync todos for any added steps."""
-            if not session.plan_steps:
-                console.print("[dim]No active plan to edit.[/dim]")
+            """Apply a modification to the current task via a new agent turn."""
+            console.print("[dim]Describe the modification you want:[/dim]")
+            try:
+                mod = (await _simple_ps.prompt_async("  modification › ")).strip()
+            except (KeyboardInterrupt, EOFError):
                 return
-            new_steps = await _edit_steps_inline(session.plan_steps, _simple_ps)
-            old_status = list(session.plan_step_status)
-            session.plan_steps = new_steps
-            session.plan_step_status = [
-                old_status[i] if i < len(old_status) else "pending"
-                for i in range(len(new_steps))
-            ]
-            plan_path = session.session_dir / "plan.md"
-            _write_plan_to_disk(new_steps, plan_path)
-            todo_tool = tool_map.get("todo")
-            while len(session.plan_todo_ids) < len(new_steps) and todo_tool:
-                i = len(session.plan_todo_ids)
-                r = await todo_tool.execute({"action": "add", "description": new_steps[i]}, workspace)
-                m = re.search(
-                    r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
-                    r.output or "",
-                )
-                session.plan_todo_ids.append(m.group() if m else "")
-            _render_plan_panel(session.plan_steps, session.plan_step_status, "Updated Plan")
+            if mod:
+                await core.run_turn(f"Modification request: {mod}")
 
         # ── Slash-command helpers ───────────────────────────────────────────────
 
@@ -1788,7 +1438,6 @@ async def run_session(
             _colors = {
                 "edit": ("#e07a30", "✎ edit"),
                 "plan": ("#4a9eff", "⏸ plan"),
-                "execute": ("#4a9eff", "⏸ plan"),
                 "chat": ("#5fb45a", "💬 chat"),
             }
             _col, _pfx = _colors.get(session.mode, ("#888888", "❯"))
@@ -2094,13 +1743,15 @@ async def run_session(
 
             if stripped == "/index":
                 _echo_user_cmd(stripped)
-                console.print("[dim]Analyzing file importance…[/dim]")
-                _chat_snapshot = await _build_chat_snapshot()
-                _file_count = _chat_snapshot.count("### ")
+                console.print("[dim]Reading project files…[/dim]")
+                _chat_snapshot = await _build_chat_summary()
+                session.chat_summary = _chat_snapshot
+                session.chat_indexed = True
+                _file_count = _chat_snapshot.count("###")
                 _snap_tokens = _estimate_tokens(_chat_snapshot)
                 console.print(
-                    f"[dim]Re-indexed {_file_count} key file(s) "
-                    f"(~{_snap_tokens // 1000}k tokens).[/dim]"
+                    f"[dim]Summarized {_file_count} file(s) "
+                    f"(~{max(_snap_tokens // 1000, 1)}k tokens cached).[/dim]"
                 )
                 if session.mode != "chat":
                     session.mode = "chat"
@@ -2113,7 +1764,7 @@ async def run_session(
             if session.mode == "edit":
                 _echo_color = "#e07a30"
                 _echo_prefix = "✎ edit"
-            elif session.mode in ("plan", "execute"):
+            elif session.mode == "plan":
                 _echo_color = "#4a9eff"
                 _echo_prefix = "⏸ plan"
             elif session.mode == "chat":
@@ -2137,25 +1788,21 @@ async def run_session(
             console.print()
 
             # Mode dispatch
-            if session.mode == "plan" or _should_plan(stripped):
-                session.mode = "plan"
+            if session.mode == "plan":
                 await _run_plan_mode(stripped)
-
-            elif session.mode == "execute":
-                await _run_execute_step()
 
             elif session.mode == "chat":
                 await _run_chat_turn(stripped)
 
             else:
-                # auto or edit: full free-form TAOR
+                # auto or edit
                 if session.mode == "edit":
                     scope = _extract_edit_scope(stripped, workspace)
                     if scope:
                         session.edit_scope = scope
                         names = ", ".join(p.name for p in scope)
                         console.print(f"[dim]Edit scope: {names}[/dim]")
-                await _run_taor_turn(stripped)
+                await core.run_turn(stripped)
 
             # Auto-compact check after each turn
             effective_ctx = fp.capabilities.effective_context_tokens

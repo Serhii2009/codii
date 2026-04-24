@@ -10,40 +10,30 @@ from typing import Any
 from codii.connection.base import ToolDefinition
 from codii.tools.base import ToolResult, timed_result
 
-_DEFAULT_TIMEOUT = 30
+_DEFAULT_TIMEOUT = 60
 _MAX_TIMEOUT = 300
+
+# Interactive CLI programs that block waiting for user input.
+_INTERACTIVE_COMMANDS_RE = re.compile(
+    r"^(?:npm\s+(?:init|create)|git\s+commit(?!\s+-m)\b|python3?\s*$|node\s*$)",
+    re.IGNORECASE,
+)
 _PYTHON_SCRIPT_RE = re.compile(r"python(?:3)?\s+([\w./\\-]+\.py)", re.IGNORECASE)
 
 
 def _looks_interactive(command: str, workspace: Path) -> bool:
-    """True if command runs a Python script that contains input() calls."""
-    m = _PYTHON_SCRIPT_RE.match(command.strip())
-    if not m:
-        return False
-    try:
-        return "input(" in (workspace / m.group(1)).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-
-
-def _translate_for_windows(command: str) -> str:
-    """Map common Unix commands to their Windows cmd.exe equivalents."""
-    s = command.lstrip()
-    if s.startswith("cat "):
-        return "type " + s[4:]
-    if s.startswith("rm -rf "):
-        return "rd /s /q " + s[7:]
-    if s.startswith("rm -r "):
-        return "rd /s /q " + s[6:]
-    if s.startswith("rm "):
-        return "del /f " + s[3:]
-    if s == "ls" or s.startswith("ls "):
-        return "dir" + s[2:]
-    if s.startswith("cp "):
-        return "copy " + s[3:]
-    if s.startswith("mv "):
-        return "move " + s[3:]
-    return command
+    """Return True if the command would block waiting for user input."""
+    stripped = command.strip()
+    if _INTERACTIVE_COMMANDS_RE.match(stripped):
+        return True
+    # Detect Python scripts that contain input() calls.
+    m = _PYTHON_SCRIPT_RE.match(stripped)
+    if m:
+        try:
+            return "input(" in (workspace / m.group(1)).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    return False
 
 
 _MAX_OUTPUT = 32_000
@@ -84,23 +74,26 @@ class BashTool:
         if not command.strip():
             return ToolResult(success=False, output="", error="No command provided.")
 
-        if sys.platform == "win32":
-            command = _translate_for_windows(command)
-
         if _looks_interactive(command, workspace):
             return ToolResult(
                 success=False, output="",
                 error=(
                     "Warning: this command appears to be an interactive program that requires "
-                    "user input. It will time out if run non-interactively. "
-                    "To verify the file was created correctly, use read_file instead of running it. "
-                    "To test it manually, open a separate terminal."
+                    "user input. It will hang if run non-interactively. "
+                    "To verify a file was created correctly, use read_file instead of running it. "
+                    "To test interactively, open a separate terminal."
                 ),
             )
 
+        # On Windows, use PowerShell so that pip, npm, python, and other tools
+        # installed via user-profile package managers (Conda, nvm, pyenv) are on PATH.
+        # On Unix, sh -c correctly inherits the calling process's PATH — no change needed.
         if sys.platform == "win32":
             proc = await asyncio.create_subprocess_exec(
-                "cmd", "/c", command,
+                "powershell.exe",
+                "-NoProfile", "-NonInteractive",
+                "-ExecutionPolicy", "Bypass",
+                "-Command", command,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 stdin=asyncio.subprocess.DEVNULL,

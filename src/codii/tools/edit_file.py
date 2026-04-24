@@ -60,17 +60,53 @@ def _parse_hunks(diff_text: str) -> list[Hunk]:
     return hunks
 
 
+def _find_hunk_position(
+    file_lines: list[str],
+    expected_old: list[str],
+    hinted_start: int,
+) -> int | None:
+    """Return the 0-based index where expected_old lines appear in file_lines.
+
+    Tries the hinted position first; if that fails, scans the whole file.
+    Matching ignores trailing whitespace on every line.
+    Returns None if the context lines cannot be found anywhere.
+    """
+    window = [e.rstrip() for e in expected_old]
+    n = len(window)
+    if not n:
+        return hinted_start
+
+    def _matches(start: int) -> bool:
+        if start + n > len(file_lines):
+            return False
+        return all(file_lines[start + j].rstrip() == window[j] for j in range(n))
+
+    if _matches(hinted_start):
+        return hinted_start
+
+    for i in range(len(file_lines) - n + 1):
+        if _matches(i):
+            return i
+    return None
+
+
 def apply_diff(original: str, diff_text: str) -> tuple[str, str | None]:
     """
     Apply a unified diff to original text.
     Returns (new_text, None) on success, or ("", error_message) on failure.
+
+    Handles CRLF vs LF transparently: normalises to LF for matching and
+    patching, then restores CRLF at the end if the original used it.
     """
     hunks = _parse_hunks(diff_text)
     if not hunks:
         return original, "No hunks found in diff."
 
-    file_lines = original.splitlines(keepends=True)
-    # Ensure each line has a trailing newline for consistent comparison
+    # Detect and normalise line endings so diffs always operate on LF lines.
+    uses_crlf = "\r\n" in original
+    working = original.replace("\r\n", "\n") if uses_crlf else original
+
+    file_lines = working.splitlines(keepends=True)
     result: list[str] = list(file_lines)
 
     # Apply hunks in reverse order so line indices stay valid
@@ -86,15 +122,25 @@ def apply_diff(original: str, diff_text: str) -> tuple[str, str | None]:
                     text += "\n"
                 expected_old.append(text)
 
-        # Verify minus-lines match file content before applying
-        actual_segment = result[old_start : old_start + len(expected_old)]
-        for i, (exp, act) in enumerate(zip(expected_old, actual_segment)):
-            if exp.rstrip("\n") != act.rstrip("\n"):
-                return (
-                    "",
-                    f"Hunk mismatch at line {old_start + i + 1}: "
-                    f"expected {exp!r}, found {act!r}",
-                )
+        # Find where the context lines actually are — try hinted position first,
+        # then scan the whole file. This tolerates off-by-one hunk headers from
+        # diffs generated against truncated or slightly stale file content.
+        actual_start = _find_hunk_position(result, expected_old, old_start)
+        if actual_start is None:
+            ctx_start = max(0, old_start - 2)
+            ctx_end = min(len(result), old_start + len(expected_old) + 2)
+            snippet = "".join(
+                f"{ctx_start + j + 1}: {line}"
+                for j, line in enumerate(result[ctx_start:ctx_end])
+            )
+            return (
+                "",
+                f"Hunk context lines not found anywhere in the file "
+                f"(hunk header says line {old_start + 1}).\n"
+                f"File content around that line:\n```\n{snippet}```\n"
+                "Re-read the file and resubmit with a corrected diff.",
+            )
+        old_start = actual_start
 
         # Build replacement lines from context (+) lines
         new_lines: list[str] = []
@@ -107,7 +153,11 @@ def apply_diff(original: str, diff_text: str) -> tuple[str, str | None]:
 
         result[old_start : old_start + len(expected_old)] = new_lines
 
-    return "".join(result), None
+    patched = "".join(result)
+    if uses_crlf:
+        # Only convert bare LF — avoid doubling any \r\n that survived patching
+        patched = re.sub(r'(?<!\r)\n', '\r\n', patched)
+    return patched, None
 
 
 def _build_correction_error(raw_path: str, original: str, added_lines: list[str]) -> str:

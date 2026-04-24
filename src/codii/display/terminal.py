@@ -66,12 +66,14 @@ async def ask_choice(prompt: str, options: list[str]) -> int:
     state = _State()
 
     def _display():
+        import html as _html
         lines = []
         for i, opt in enumerate(options):
+            safe = _html.escape(opt)
             if i == state.selected:
-                lines.append(f"<b><ansicyan>  ❯ {opt}</ansicyan></b>")
+                lines.append(f"<b><ansicyan>  ❯ {safe}</ansicyan></b>")
             else:
-                lines.append(f"    <ansiwhite>{opt}</ansiwhite>")
+                lines.append(f"    <ansiwhite>{safe}</ansiwhite>")
         return HTML("\n".join(lines))
 
     kb = _KB()

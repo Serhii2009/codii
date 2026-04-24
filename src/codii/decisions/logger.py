@@ -16,18 +16,22 @@ class DecisionLogger:
         session_dir.mkdir(parents=True, exist_ok=True)
 
     def log(self, type: DecisionType, payload: dict[str, Any]) -> None:
-        record = DecisionRecord(
-            ts=datetime.now(timezone.utc),
-            type=type,
-            payload=payload,
-        )
-        line = record.model_dump_json() + "\n"
-        with self._jsonl.open("a", encoding="utf-8") as f:
-            f.write(line)
+        try:
+            record = DecisionRecord(
+                ts=datetime.now(timezone.utc),
+                type=type,
+                payload=payload,
+            )
+            line = record.model_dump_json() + "\n"
+            with self._jsonl.open("a", encoding="utf-8") as f:
+                f.write(line)
 
-        human = _format_human(record)
-        with self._log.open("a", encoding="utf-8") as f:
-            f.write(human + "\n\n")
+            human = _format_human(record)
+            with self._log.open("a", encoding="utf-8") as f:
+                f.write(human + "\n\n")
+        except Exception:
+            # Logging must never crash the agent loop.
+            pass
 
     def read_records(
         self,
