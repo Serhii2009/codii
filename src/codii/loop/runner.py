@@ -38,10 +38,14 @@ from codii.tools.edit_file import EditFileTool
 from codii.tools.list_dir import ListDirTool
 from codii.tools.read_file import ReadFileTool
 from codii.tools.spawn_subagent import BUILTIN_AGENTS, SpawnSubagentTool
-from codii.tools.todo import TodoTool
 from codii.tools.write_file import WriteFileTool
 
 console = Console()
+
+
+def _safe(s: str) -> str:
+    """Strip surrogate code points so Rich never raises UnicodeEncodeError."""
+    return s.encode("utf-8", errors="replace").decode("utf-8")
 
 _TOOL_INTENT_RE = re.compile(
     r"\b(i will|i'll|i can|i would|let me|i'm going to|going to)\b.{0,80}"
@@ -99,7 +103,6 @@ _ALL_TOOLS: list[Tool] = [
     EditFileTool(),
     BashTool(),
     ListDirTool(),
-    TodoTool(),
     SpawnSubagentTool(),
 ]
 
@@ -192,22 +195,37 @@ def _write_plan_to_disk(steps: list[str], path: "Path") -> None:
     path.write_text("# Plan\n\n" + "".join(f"{i}. {s}\n" for i, s in enumerate(steps, 1)))
 
 
+_DOC_FILE_STEMS = frozenset({
+    "readme", "changelog", "contributing", "license", "authors",
+    "notice", "history", "todo", "changes", "copying",
+})
+
+
 def _extract_edit_scope(user_input: str, workspace: "Path") -> "set[Path]":
-    """Extract file paths mentioned in user input that exist in workspace."""
+    """Extract file paths mentioned in user input that exist in workspace.
+
+    Prefers code/config files over documentation files when both are mentioned,
+    to avoid README.md becoming the scope when the user is editing source files.
+    """
     candidates = re.findall(
         r'[\w./\\-]+\.(?:py|js|ts|json|toml|yaml|yml|md|txt|sh|rs|go|c|cpp|h|java|rb)',
         user_input,
     )
-    scope: set[Path] = set()
+    code_files: list[Path] = []
+    doc_files: list[Path] = []
     for c in candidates:
         p = (workspace / c).resolve()
         try:
             p.relative_to(workspace.resolve())
-            if p.exists():
-                scope.add(p)
         except ValueError:
-            pass
-    return scope
+            continue
+        if not p.exists():
+            continue
+        if p.stem.lower() in _DOC_FILE_STEMS:
+            doc_files.append(p)
+        else:
+            code_files.append(p)
+    return set(code_files if code_files else doc_files)
 
 
 async def _edit_steps_inline(steps: list[str], prompt_session: Any) -> list[str]:
@@ -400,7 +418,10 @@ async def _collect_response(
                     if live is not None:
                         visible = combined[-2000:] if len(combined) > 2000 else combined
                         style = "dim italic" if in_think else ""
-                        live.update(_Text(visible, style=style, no_wrap=False))
+                        try:
+                            live.update(_Text(_safe(visible), style=style, no_wrap=False))
+                        except Exception:
+                            pass
             case ToolCall() as tc:
                 tool_calls.append(tc)
                 status_text[0] = f"calling {tc.name}..."
@@ -1270,14 +1291,16 @@ async def run_session(
                     break
                 seen.add(resolved)
                 try:
+                    rel = str(path.relative_to(workspace.resolve()))
+                except ValueError:
+                    rel = str(path)
+                try:
                     content = path.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     continue
+                # Store FULL content in session cache before any truncation
+                session.file_cache[rel] = content
                 session.record_read(path)
-                try:
-                    rel = str(path.relative_to(workspace))
-                except ValueError:
-                    rel = str(path)
 
                 file_lines = content.splitlines()
                 total = len(file_lines)

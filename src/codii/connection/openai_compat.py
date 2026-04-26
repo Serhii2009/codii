@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from typing import Any, AsyncIterator
 
@@ -17,6 +18,12 @@ from codii.connection.base import (
     ToolDefinition,
 )
 from codii.errors import ConnectionError as CodiiConnectionError, endpoint_unreachable
+
+
+# Matches pipe-delimited special tokens emitted by some models (e.g. Qwen3's
+# <|channel>thought, <|im_start|>, <|endoftext|>). These must be stripped
+# before the text reaches the agent loop or context history.
+_SPECIAL_TOKEN_RE = re.compile(r"<\|[a-zA-Z0-9_:/]*\|?>")
 
 
 def _tool_defs_to_openai(tools: list[ToolDefinition]) -> list[dict[str, Any]]:
@@ -62,9 +69,11 @@ async def parse_openai_sse_stream(
         delta = choice.get("delta", {})
         finish_reason = choice.get("finish_reason")
 
-        # Accumulate text
+        # Accumulate text — strip pipe-delimited special tokens before yielding
         if content := delta.get("content"):
-            yield TextChunk(text=content)
+            content = _SPECIAL_TOKEN_RE.sub("", content)
+            if content:
+                yield TextChunk(text=content)
 
         # Accumulate tool call fragments
         for tc_fragment in delta.get("tool_calls", []):

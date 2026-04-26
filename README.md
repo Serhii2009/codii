@@ -1,35 +1,40 @@
 <div align="center">
 
-# Codii
+# Codii — Local Models with Agentic Power
 
-**Local models, full agentic coding, no subscription.**
+**A terminal-native agentic coding runtime that adapts to your model, not the other way around.**
 
-[![PyPI version](https://img.shields.io/pypi/v/codii.svg)](https://pypi.org/project/codii/)
+[![PyPI version](https://img.shields.io/pypi/v/codii?cachebust=0)](https://pypi.org/project/codii/)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](tests/)
 
 </div>
 
 ---
 
-codii is a terminal-native agentic coding runtime for local open-weight models. Point it at any model exposed through Ollama, vLLM, LM Studio, or a Colab tunnel, and codii probes what that model can actually do, selects scaffolding tuned to its real capabilities, parses and repairs its tool calls at the wire level, and runs a full agentic loop that writes files, runs commands, and completes tasks — not describes them. The same autonomous behavior you get from Claude Code, on a model you run yourself, with every scaffolding decision visible in the log, every session replayable, and no subscription.
+## What is Codii?
+
+Codii is a self-contained terminal tool that turns any local or cloud language model into a working coding agent. Point it at an Ollama server, an LM Studio instance, a vLLM deployment, or OpenRouter — Codii probes the model's real capabilities, selects the right scaffolding strategy, and runs a full agentic loop that reads, edits, and executes code in your codebase.
+
+No cloud subscription required for local models. No vendor lock-in.
 
 ---
 
-## Why codii exists
+## Why Codii Exists
 
-The best open-weight coding models in 2025–2026 — Gemma 4, Qwen3-Coder, Devstral — sit within five to eight percentage points of Claude Sonnet on coding benchmarks. The hardware to run them is a one-time purchase or free (Colab). Yet every attempt to get autonomous agentic coding behavior from a local model hits the same wall: the model becomes a chatbot. It describes what it would do. It does not do it. Files are not created. Commands are not executed. The loop does not close.
+Agentic coding runtimes were designed around frontier models — large, well-behaved, with native function calling, reliable JSON output, and enormous context windows. Smaller open-weight models don't share those properties, and behavior degrades as a result: the model narrates what it would do instead of doing it. Files aren't created. Commands aren't run. The loop doesn't close.
 
-The cause is not model quality. It is scaffolding mismatch. Agentic coding runtimes were designed around Claude and its specific tool-calling behavior. Pour a different model into that scaffold and the behavior degrades — not because the model is worse, but because the scaffold is wrong for it.
+The cause isn't model quality. It's **scaffolding mismatch**.
 
-The research is consistent: varying scaffolding around a fixed model produces larger performance swings than varying the model inside a fixed scaffold. codii is the runtime that acts on that finding. **The harness adapts to the model**, not the other way around. Before any agentic action is taken, codii probes the connected model, builds a capability fingerprint, and selects a scaffolding configuration tuned to that specific model's measured behavior.
+Research consistently shows that varying the scaffolding around a fixed model produces larger performance swings than varying the model inside a fixed scaffold. Codii acts on this finding. Before any agentic action is taken, it probes the connected model across four dimensions, builds a capability fingerprint, and selects a system prompt, tool-call format, and guard-rail configuration tuned to that specific model's measured behavior.
+
+**The harness adapts to the model.**
 
 ---
 
 ## Installation
 
-**Recommended (pipx — isolates codii from your project environments):**
+**Recommended (isolates codii from your project environments):**
 
 ```bash
 pipx install codii
@@ -43,136 +48,279 @@ pip install codii
 
 Both produce a `codii` command available immediately in your terminal.
 
-**Python 3.11 or later is required.**
+**Python 3.11 or later required.**
+
+Optional — serve mode (Anthropic Messages API shim backed by your local model):
+
+```bash
+pip install "codii[serve]"
+```
 
 ---
 
-## Quick start
+## Quick Start
+
+**First run — interactive backend setup wizard:**
 
 ```bash
-# Start a session (first run walks you through backend setup)
 codii
-
-# Probe a specific model directly
-codii probe --backend ollama --model gemma4:27b
-
-# Connect to a Colab tunnel
-codii connect https://your-tunnel.trycloudflare.com
-
-# View the decision log for the last session
-codii decisions
-
-# Inspect or override the current model's fingerprint
-codii fingerprint show
-codii fingerprint edit
 ```
 
-On first run, codii auto-detects any locally-running Ollama or LM Studio instance, lists available models, and asks you to pick one. After selecting, it probes the model's capabilities and drops into a session prompt.
+Codii auto-detects any locally-running Ollama or LM Studio instance, lists available models, probes the selected one, and drops you into a session.
 
----
-
-## How the probe works
-
-Before the first session, codii runs four capability tests against the connected model. The probe takes roughly ten seconds and is cached; it does not re-run unless the model or backend changes.
-
-**The four tests:**
-
-1. **Tool call format** — sends a request with a tool definition and inspects the raw response to determine which format the model emits (`gemma4_tokens`, `hermes_xml`, `qwen_json`, `mistral_json`, `openai_json`, or none)
-2. **Effective context window** — places a needle at 25%, 50%, and 90% of the model's claimed context and measures actual retrieval depth
-3. **Reasoning token support** — detects whether the model emits `<think>`, `<thinking>`, or `<|begin_of_thought|>` delimiters
-4. **Structured output reliability** — runs five JSON-schema requests and scores the fraction that parse correctly
-
-**Example output:**
-
-```
-Family: gemma4  Format: gemma4_tokens  Context: 32k tokens
-Structured output: 0.98  Reasoning: supported (<think>)
-Scaffolding tier: 1 — Native tool calling in gemma4_tokens format, effective context 32k, scored 0.98 — Tier 1
-```
-
-The fingerprint is saved to `~/.codii/fingerprints/<backend>_<model>_<hash>.json`. If the probe produced wrong results, override values manually:
+**Specify a backend explicitly:**
 
 ```bash
-codii fingerprint edit
+codii --backend ollama
+codii --backend openrouter
+codii --backend vllm
 ```
 
----
-
-## Scaffolding tiers
-
-The tier is selected automatically from the fingerprint. Every scaffolding decision is logged.
-
-| Tier  | Condition                                                                      | Behavior                                                                                       |
-| ----- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| **1** | Native tool calling verified, structured output ≥ 0.9, effective context ≥ 16k | Full tool surface, native JSON definitions, parser matched to model format                     |
-| **2** | Native tool calling unreliable or absent, structured output ≥ 0.5              | Prompt-engineered XML tool format with examples, max 7 tools exposed, repair enabled           |
-| **3** | Structured output < 0.5                                                        | Heavily guided natural-language format, max 3 tools, step-by-step instructions, generic parser |
-
-Tier 1 sends native tool schemas to the model and relies on its built-in tool-calling behavior. Tier 2 injects the tool schema into the system prompt as XML and teaches the model the format with few-shot examples. Tier 3 reduces the tool surface to the minimum required and instructs the model explicitly on each step.
-
----
-
-## Supported models
-
-| Family                    | Formats detected          | Notes                                             |
-| ------------------------- | ------------------------- | ------------------------------------------------- |
-| **Gemma 4**               | `gemma4_tokens`           | Six-token delimiter structure; Ollama and vLLM    |
-| **Qwen / Qwen3-Coder**    | `hermes_xml`, `qwen_json` | Hermes XML or native JSON depending on deployment |
-| **Mistral / Devstral**    | `mistral_json`            | `[TOOL_CALLS]` marker + JSON array                |
-| **Llama derivatives**     | `openai_json`             | OpenAI-compatible with model-specific quirks      |
-| **Deepseek**              | `openai_json`             | Standard OpenAI-compatible                        |
-| **Phi**                   | `openai_json`             | Standard OpenAI-compatible                        |
-| **Any OpenAI-compatible** | `openai_json`             | Generic fallback with repair                      |
-
-If a model emits a format that is not recognized, codii falls back to the generic parser, which applies eight levels of repair heuristics before giving up.
-
----
-
-## Decision log
-
-Every scaffolding adaptation codii makes is recorded in a human-readable log. The log covers: tier selection rationale, which parser was dispatched, every repair attempt and which heuristic succeeded, failure archetype interventions, permission decisions, and circuit-breaker activations.
+**Connect to any OpenAI-compatible endpoint:**
 
 ```bash
-# Show all decisions from the last session
-codii decisions
-
-# Filter by type
-codii decisions --type repair
-codii decisions --type tier_select
+codii connect http://localhost:8000
 ```
 
-The log is also written as JSONL to `~/.codii/sessions/<session-id>/decisions.jsonl` for programmatic use and future replay.
+**Other useful commands:**
+
+```bash
+codii probe                  # Re-run capability probe for the current model
+codii decisions              # View the decision log from the last session
+codii replay                 # List and replay past session transcripts
+codii fingerprint show       # Display the current model fingerprint
+codii fingerprint edit       # Open fingerprint in $EDITOR for manual tuning
+codii fingerprint list       # List all stored fingerprints
+codii serve                  # Start Anthropic Messages API shim (requires [serve])
+```
 
 ---
 
-## No telemetry
+## Key Features
 
-codii does not phone home. Every HTTP request goes to your configured model endpoint and nowhere else. No usage data, no error reporting, no analytics. Verifiable by reading the source: the only outbound HTTP client is in `src/codii/connection/`, and it speaks only to the endpoint you configure.
+**Multi-backend support**
+Ollama (default `:11434`), LM Studio (default `:1234`), vLLM, OpenRouter, and any generic OpenAI-compatible endpoint. The first-run wizard auto-detects local backends. OpenRouter setup includes a masked API key prompt.
+
+**Automatic capability probing**
+Four sequential probes run before the first session and results are cached per model:
+
+- Tool-call format detection — sends a test tool definition and classifies the model's raw response format (`gemma4_tokens`, `hermes_xml`, `qwen_json`, `mistral_json`, `openai_json`, or none)
+- Effective context window measurement — needle-in-haystack test at 25%, 50%, and 90% of the model's claimed context depth
+- Reasoning token support detection — identifies `<think>`, `<thinking>`, `<|begin_of_thought|>`, and similar delimiters
+- Structured output reliability — five JSON-schema requests scored as a 0–1 reliability fraction
+
+**Three-tier adaptive scaffolding**
+System prompt, tool format, and guard rails are selected from the fingerprint. Tiers adapt dynamically within a session on repeated parse failures or successes.
+
+| Tier  | Condition                                                          | Tool Format                                |
+| ----- | ------------------------------------------------------------------ | ------------------------------------------ |
+| **1** | Native tool calling AND reliability ≥ 0.9 AND context ≥ 16k tokens | Native JSON function definitions           |
+| **2** | Structured output reliability ≥ 0.5                                | Prompt-engineered XML with inline examples |
+| **3** | Structured output reliability < 0.5                                | Guided JSON, one call at a time            |
+
+**Four interactive modes**
+
+- **Auto** (default) — full tool suite, all guards active
+- **Edit** — scoped file editing with `edit_file` discipline enforced
+- **Plan** — LLM generates a numbered plan; keyboard UI to approve, edit individual steps inline, or reject before execution
+- **Chat** — read-only Q&A with two-phase workspace indexing
+
+Cycle through modes with **Shift+Tab**.
+
+**Complete tool suite**
+
+| Tool             | Description                                                                                       |
+| ---------------- | ------------------------------------------------------------------------------------------------- |
+| `read_file`      | UTF-8 file read, sandboxed to workspace                                                           |
+| `write_file`     | Atomic write via temp-file swap (new files only)                                                  |
+| `edit_file`      | `old_str` → `new_str` replacement with two-pass whitespace-tolerant matching                      |
+| `bash`           | Shell execution (PowerShell on Windows, sh on Unix); timeout 60–300s; blocks interactive commands |
+| `list_dir`       | Directory listing; skips `.git`, `node_modules`, `__pycache__`, `.venv`                           |
+| `spawn_subagent` | Delegates subtasks to built-in researcher / reviewer / planner agents with restricted tool sets   |
+
+**Slash commands with autocomplete dropdown**
+`/help` `/clear` `/compact` `/context` `/init` `/index` `/chat` `/edit` `/plan` `/scope` `/auto` `/exit`
+
+**Dynamic Context Block (DCB)**
+An ephemeral user-role message injected before each inner LLM call. It contains the active tool list, a tier-specific format hint, the last 10 session actions, and the current plan state. It is never stored in history and never consumes persistent context.
+
+**WorkflowLock**
+A state machine that arms when `read_file` is called and forces the next tool call to be `edit_file` or `write_file` on the same path. Prevents the common drift pattern where a model reads a file and then moves on without making the edit.
+
+**Weak Model Bridge**
+Detects when a smaller model writes correct code as a prose text block instead of a tool call, extracts the code, and injects a precision `edit_file` directive so the edit lands regardless.
+
+**Circuit Breaker**
+Detects stuck patterns — the same read-only tool called on the same file repeatedly with no substantive progress — and injects a redirection to break the loop.
+
+**Session-wide codebase cache**
+Chat mode caches file contents and a codebase summary per session. Edit mode preloads scoped files into the conversation so the model can call `edit_file` directly without a redundant read.
+
+**Context auto-compaction**
+When conversation history reaches 75% of the effective context window, a summarization pass compresses old turns. A cooldown prevents thrashing after low-value compactions. Also available on demand with `/compact`.
+
+**Decision logging**
+Every guard evaluation, tier adaptation, parse attempt, repair heuristic, and tool execution is recorded to `~/.codii/sessions/<id>/decisions.jsonl`. Review with `codii decisions`.
+
+**Session replay**
+Full conversation transcripts are saved per session and can be replayed with `codii replay`.
+
+**Beautiful terminal UI**
+Rich library panels, spinning probe loader, live token counter (used / cap with percentage), keyboard-navigable menus, and masked password input for OpenRouter setup.
 
 ---
 
-## Project status
+## Supported Model Families
 
-| Version  | Status      | Scope                                                                                               |
-| -------- | ----------- | --------------------------------------------------------------------------------------------------- |
-| **v0.1** | Complete    | Connection layer, capability probe, fingerprint store, scaffolding tier selection, decision log     |
-| **v0.2** | In progress | Wire-level parser and repair for all major model families, basic agentic loop with core tools       |
-| **v0.3** | Planned     | Full loop with failure archetype mitigations, context compaction, subagent support, plan/edit modes |
-| **v0.4** | Planned     | Session replay, Anthropic Messages API shim, polished Colab notebook                                |
+| Family                       | Format Detected  | Typical Tier |
+| ---------------------------- | ---------------- | ------------ |
+| Gemma 4                      | `gemma4_tokens`  | 1            |
+| Qwen / QwQ (Qwen2.5, Qwen3)  | `qwen_json`      | 1 or 2       |
+| Mistral / Devstral / Mixtral | `mistral_json`   | 1 or 2       |
+| Hermes (NousResearch)        | `hermes_xml`     | 2            |
+| LLaMA / LLaMA-3              | `openai_json`    | 1 or 2       |
+| DeepSeek                     | `openai_json`    | 1            |
+| Phi                          | detected by name | 2 or 3       |
+| Any OpenAI-compatible        | native           | 1            |
+| Other / unknown              | fallback parser  | 2 or 3       |
 
-v0.1 is stable and installable. v0.2 is actively developed on `main`.
+If a model emits an unrecognized format, Codii falls back to the generic parser, which applies multiple repair heuristics before giving up.
+
+---
+
+## Modes
+
+### Auto (default)
+
+The full agent loop. All tools available, all guards active. Best for open-ended "implement this feature" or "fix this bug" requests where Codii should determine the steps autonomously.
+
+### Chat (`/chat`)
+
+Read-only. Only `read_file` and `list_dir` are available. On first invocation Codii indexes the workspace: reads the most important files, builds a codebase summary, and caches it for the session. Subsequent questions answer from the cache without re-reading. Best for "how does X work" or "where is Y defined" questions.
+
+### Edit (`/edit`)
+
+Scoped file editing. Mention files in your prompt or use `/scope` to restrict the edit surface. Scoped files are preloaded into the conversation so the model can call `edit_file` directly without a redundant read. Best for targeted, surgical changes to known files.
+
+### Plan (`/plan`)
+
+Two-phase execution. First, Codii generates a numbered step-by-step plan and presents it in a keyboard-navigable UI — approve, edit individual steps inline, or reject. After approval, execution begins with the active plan shown in the Dynamic Context Block at every step. Best for multi-file refactors or complex tasks where you want to review before any files change.
+
+---
+
+## Slash Commands
+
+| Command      | Description                                               |
+| ------------ | --------------------------------------------------------- |
+| `/help`      | Show available commands                                   |
+| `/clear`     | Clear conversation history (preserves session metadata)   |
+| `/compact`   | Summarize history to reclaim context tokens               |
+| `/context`   | Show token usage breakdown (used / cap / %)               |
+| `/init`      | Generate `CODII.md` — LLM-analyzed project documentation  |
+| `/index`     | Re-index workspace files for Chat mode                    |
+| `/chat`      | Switch to Chat mode                                       |
+| `/edit`      | Switch to Edit mode                                       |
+| `/plan`      | Switch to Plan mode                                       |
+| `/plan edit` | Open the current plan for inline step editing             |
+| `/scope`     | Show or update the current edit scope                     |
+| `/auto`      | Toggle auto-approval (skip per-tool confirmation prompts) |
+| `/exit`      | Exit the session                                          |
+
+---
+
+## CLI Reference
+
+| Command                  | Description                                                  |
+| ------------------------ | ------------------------------------------------------------ |
+| `codii`                  | Start a session (first-run setup if unconfigured)            |
+| `codii probe`            | Re-run the capability probe for the current model            |
+| `codii connect <url>`    | Connect to a new backend, list models, probe                 |
+| `codii decisions`        | Show the decision log from the most recent session           |
+| `codii replay`           | List and replay past session transcripts                     |
+| `codii fingerprint show` | Display the current model fingerprint                        |
+| `codii fingerprint edit` | Open the fingerprint in `$EDITOR` for manual tuning          |
+| `codii fingerprint list` | List all stored fingerprints                                 |
+| `codii serve`            | Start Anthropic Messages API shim (requires `[serve]` extra) |
+
+**Global flags:** `--backend`, `--auto`
+
+`codii probe` additionally accepts: `--backend`, `--endpoint`, `--model`, `--verbose`
+
+---
+
+## Architecture Overview
+
+```
+codii (CLI)
+  │
+  ├── BackendAdapter ── Ollama / vLLM / LM Studio / OpenRouter / Generic OpenAI-compat
+  │
+  ├── Probe Pipeline ── tool_call → context_window → reasoning → structured_output
+  │       └── CapabilityFingerprint ── stored in ~/.codii/fingerprints/
+  │
+  ├── Scaffolding Selector ── picks Tier 1 / 2 / 3 from fingerprint
+  │       └── tier{1,2,3}.txt ── system prompts per tier
+  │
+  ├── Parser Dispatch ── gemma4 / qwen / hermes / mistral / generic
+  │
+  └── Session (TAOR Loop)
+        ├── AgentCore ── Think → Execute → Verify per turn
+        │     ├── WorkflowLock ── arm on read_file, force next call to edit/write
+        │     ├── Weak Model Bridge ── extract code-as-text → inject edit_file
+        │     ├── Circuit Breaker ── detect and interrupt stuck patterns
+        │     └── ContextInjector ── Dynamic Context Block (ephemeral, not stored)
+        │
+        ├── Session State
+        │     ├── conversation history
+        │     ├── reads_this_session (read-before-write guard)
+        │     ├── action_log (last 20 entries)
+        │     ├── file_cache (chat indexing + edit preloading)
+        │     └── PlanState (step index + DCB rendering)
+        │
+        └── Tools
+              read_file / write_file / edit_file / bash / list_dir / spawn_subagent
+```
+
+Everything is sandboxed to the workspace directory. Tools reject paths that escape via symlinks or `..` traversal. Sensitive paths (`.env`, `.ssh`, `.aws`, `.gnupg`, `credentials`) are blocked regardless of workspace location.
+
+---
+
+## Project Status
+
+**v0.1.0 — current release.**
+
+The probe pipeline, fingerprint system, tier-based scaffolding, and agentic core are stable. All four modes (auto, chat, edit, plan), the full slash command set, and the terminal UI are implemented and working.
+
+**With capable models (31B+ quantized, or cloud models via OpenRouter):** the agent loop is reliable. WorkflowLock, the Circuit Breaker, and the Dynamic Context Block collectively keep the model on track through long multi-step tasks.
+
+**With smaller models (7B, 2B):** models generally produce correct code but can struggle with consistent tool-call formatting. The Weak Model Bridge handles the most common failure mode (code written as a text block) but doesn't resolve every formatting failure. Tier 2 and Tier 3 scaffolding improve reliability significantly for these models.
+
+Active development continues. The public API is not yet stable.
 
 ---
 
 ## Contributing
 
-Issues and pull requests are welcome. Before opening a PR:
+```bash
+git clone <repo-url>
+cd codii
+pip install -e ".[dev]"
+```
 
-- Run `pytest` — all tests must pass
-- Run `mypy --strict src/codii` — no new type errors
-- Run `ruff check src/ tests/` — no lint errors
+```bash
+pytest                           # run tests
+ruff check src/ tests/           # lint
+ruff format src/                 # format
+mypy --strict src/codii          # type check
+```
 
-The `SYSTEM_DESIGN_DOCUMENT.md` in the repository root is the authoritative specification for intended behavior. If a PR changes behavior that the design document describes, update the document in the same commit.
+Open an issue to discuss large changes before submitting a PR. If a PR changes behavior described in `SYSTEM_DESIGN_DOCUMENT.md`, update the document in the same commit.
+
+---
+
+## No Telemetry
+
+Codii makes no outbound requests except to your configured endpoint. No usage data, no error reporting, no analytics. For local backends, all traffic stays on your machine. Verifiable by reading `src/codii/connection/` — the only HTTP client in the project.
 
 ---
 

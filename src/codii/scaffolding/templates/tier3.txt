@@ -7,7 +7,7 @@ Output a single JSON tool call — nothing else.
 {"name": "read_file", "arguments": {"path": "src/main.py"}}
 {"name": "write_file", "arguments": {"path": "out.py", "content": "print('hi')\n"}}
 {"name": "bash", "arguments": {"command": "python out.py"}}
-{"name": "edit_file", "arguments": {"path": "src/main.py", "diff": "--- src/main.py\n+++ src/main.py\n@@ -1,1 +1,1 @@\n-old\n+new\n"}}
+{"name": "edit_file", "arguments": {"path": "src/main.py", "old_str": "x = 1", "new_str": "x = 2"}}
 {"name": "list_dir", "arguments": {"path": "."}}
 
 ## Rules
@@ -17,3 +17,4 @@ Output a single JSON tool call — nothing else.
 - Never ask the user for file contents. You have read_file. Use it.
 - On error: call a different tool immediately. Do not apologize.
 - Tool names are exact: read_file, write_file, edit_file, bash, list_dir.
+- FORBIDDEN: Do NOT output code blocks. If you have code to write, call write_file or edit_file.

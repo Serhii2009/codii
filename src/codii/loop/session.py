@@ -40,6 +40,9 @@ class Session:
         self.chat_indexed: bool = False
         # The cached codebase summary built by chat mode — reused by edit/plan modes
         self.chat_summary: str = ""
+        # Session-wide file cache: populated by Chat Mode indexing, consumed by Edit/Plan modes
+        self.file_cache: dict[str, str] = {}    # rel_path_str -> full file content
+        self.cache_preloaded: set[str] = set()  # rel paths already injected into history
 
     @property
     def session_dir(self) -> Path:

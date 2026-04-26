@@ -173,6 +173,7 @@ def _detect_backend_type(adapter: BackendAdapter) -> str:
     from codii.connection.ollama import OllamaAdapter
     from codii.connection.vllm import VllmAdapter
     from codii.connection.lmstudio import LMStudioAdapter
+    from codii.connection.openrouter import OpenRouterAdapter
 
     match adapter:
         case OllamaAdapter():
@@ -181,6 +182,8 @@ def _detect_backend_type(adapter: BackendAdapter) -> str:
             return "vllm"
         case LMStudioAdapter():
             return "lmstudio"
+        case OpenRouterAdapter():
+            return "openrouter"
         case _:
             return "openai_compat"
 

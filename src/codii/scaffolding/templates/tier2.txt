@@ -18,17 +18,18 @@ When done: say "Done." with a brief summary. All other responses must contain a 
 </parameter>
 </tool>
 
-**Apply a diff edit**
+**Edit an existing file** (preferred method)
 <tool name="edit_file">
 <parameter name="path">src/main.py</parameter>
-<parameter name="diff">--- src/main.py
-+++ src/main.py
-@@ -5,2 +5,2 @@
- def greet():
--    print("hello")
-+    print("Hello World")
-</parameter>
+<parameter name="old_str">def greet():
+    print("hello")</parameter>
+<parameter name="new_str">def greet():
+    print("Hello World")</parameter>
 </tool>
+
+old_str = the EXACT lines from the file (copy-paste from read_file output).
+new_str = the replacement content.
+Always call read_file first so old_str is guaranteed to match.
 
 **Run a shell command**
 <tool name="bash">
@@ -46,5 +47,6 @@ When done: say "Done." with a brief summary. All other responses must contain a 
 2. Only access files inside the workspace directory.
 3. If a tool fails, read the error and try a different approach immediately — no apologies.
 4. Work step by step: one action, observe result, decide next.
-5. Tool names are exact: read_file, write_file, edit_file, bash, list_dir, todo.
-6. Use write_file ONLY for brand-new files. For existing files, always use edit_file.
+5. Tool names are exact: read_file, write_file, edit_file, bash, list_dir.
+6. Use write_file ONLY for brand-new files that do not yet exist. For existing files, always use edit_file with old_str/new_str.
+7. FORBIDDEN: Do NOT write code as text (``` blocks). If you have code to write, call write_file (new files) or edit_file (existing files). Text is only allowed for "Done." summaries.

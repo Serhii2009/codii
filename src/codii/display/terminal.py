@@ -127,6 +127,15 @@ async def ask_text(prompt: str, *, default: str = "") -> str:
     return result if result else default
 
 
+async def ask_password(prompt: str) -> str:
+    """Masked single-line input — characters are replaced with bullets."""
+    from prompt_toolkit.shortcuts import PromptSession
+    from prompt_toolkit.formatted_text import HTML
+
+    _ps: PromptSession[str] = PromptSession(is_password=True)
+    return (await _ps.prompt_async(HTML(f"<ansicyan>{prompt}: </ansicyan>"))).strip()
+
+
 async def confirm(prompt: str, *, default: bool = False) -> bool:
     """y/n confirmation prompt."""
     from prompt_toolkit.shortcuts import PromptSession

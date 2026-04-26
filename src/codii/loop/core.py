@@ -5,6 +5,7 @@ _run_taor_turn / run_all_steps / run_chat_turn trifecta.
 """
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
 from typing import Any, Callable
@@ -49,6 +50,19 @@ _ASKS_FOR_FILE_RE = re.compile(
 
 # Detects substantial code blocks (>100 chars of content) — model wrote code as text
 _CODE_AS_TEXT_RE = re.compile(r"```[a-zA-Z]*\n.{100,}", re.DOTALL)
+
+
+def _safe(s: str) -> str:
+    """Strip surrogate code points so Rich never raises UnicodeEncodeError."""
+    return s.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _session_rel(path: Path, workspace: Path) -> str | None:
+    """Return path as a string relative to workspace (resolved), or None if outside."""
+    try:
+        return str(path.relative_to(workspace.resolve()))
+    except ValueError:
+        return None
 
 
 class AgentCore:
@@ -102,6 +116,8 @@ class AgentCore:
         self._tier_promoted = False
         # Tracks whether a write/edit/bash succeeded in the current inner turn
         self._had_substantive_success: bool = False
+        # WorkflowLock: set to path after a successful read; cleared after successful edit/write
+        self._workflow_lock_path: str | None = None
 
     def update_scaffolding(
         self,
@@ -140,6 +156,7 @@ class AgentCore:
         """
         effective_mode = mode or self._session.mode
         effective_auto = auto_approve or self._session.auto_mode
+        self._workflow_lock_path = None  # reset WorkflowLock for each new outer turn
 
         if effective_mode == "chat":
             if self._session.chat_indexed:
@@ -164,7 +181,36 @@ class AgentCore:
         self._session.add_message(RequestMessage(role="user", content=prompt))
         self._session.turn_count += 1
 
+        # Cache pre-load: for each cached file in edit_scope, inject its content into history
+        # once so the model can call edit_file directly without a redundant read.
+        if effective_mode != "chat" and self._session.edit_scope and self._session.file_cache:
+            _newly_preloaded: list[str] = []
+            for _scope_path in self._session.edit_scope:
+                _rel = _session_rel(_scope_path, self._session.workspace)
+                if not _rel or _rel not in self._session.file_cache:
+                    continue
+                if _rel in self._session.cache_preloaded:
+                    continue
+                _cached_content = self._session.file_cache[_rel]
+                self._session.add_message(RequestMessage(
+                    role="user",
+                    content=(
+                        f"[WORKSPACE INDEX] '{_rel}' was previously indexed and is pre-loaded.\n"
+                        f"Full content:\n{_cached_content}\n"
+                        "Do NOT call read_file. Call edit_file directly."
+                    ),
+                ))
+                self._session.reads_this_session.add(_scope_path.resolve())
+                self._session.record_action("read_file", {"path": _rel}, _cached_content)
+                self._session.cache_preloaded.add(_rel)
+                _newly_preloaded.append(_rel)
+            # Pre-arm WorkflowLock when exactly one target was freshly pre-loaded
+            if len(_newly_preloaded) == 1:
+                self._workflow_lock_path = _newly_preloaded[0]
+
         reprompt_count = 0
+        _code_as_text_count = 0
+        _text_only_count = 0
         turn_had_malformed = False
         max_turns = _MAX_CHAT_INNER_TURNS if effective_mode == "chat" else _MAX_INNER_TURNS
         # Loop-break guard: detect same read-only tool on same file N times in a row
@@ -189,6 +235,9 @@ class AgentCore:
 
             try:
                 text, raw_tool_calls = await self._stream_response(messages, active_defs)
+            except asyncio.CancelledError:
+                self._console.print("[red]Stream interrupted — connection lost. You can retry.[/red]")
+                break
             except Exception as e:
                 self._console.print(f"[red]Connection error: {e}[/red]")
                 break
@@ -210,6 +259,43 @@ class AgentCore:
                 turn_had_malformed = True
 
             if not parsed_calls:
+                # Edit/auto mode + no repair failure: discard text, inject directive, re-loop.
+                # DO NOT add text to history — next iteration re-sends same context + injection.
+                if effective_mode != "chat" and not repair_failed:
+                    _text_only_count += 1
+                    if _text_only_count >= 3:
+                        self._console.print(
+                            "[red]Model produced text instead of a tool call "
+                            f"after {_text_only_count} attempts — aborting turn.[/red]"
+                        )
+                        break
+
+                    if _CODE_AS_TEXT_RE.search(text):
+                        _code_as_text_count += 1
+                        if _code_as_text_count >= 2:
+                            self._build_bridge_injection(text)
+                            if not self._session.pending_injections:
+                                self._session.add_injection(
+                                    "[SYSTEM: You are in EDIT MODE. "
+                                    "You MUST respond with a tool call. Text answers are forbidden. "
+                                    "Call a tool immediately.]"
+                                )
+                        else:
+                            self._session.add_injection(
+                                "[SYSTEM: Do not write code as plain text. "
+                                "Use edit_file(path, old_str='[exact lines to replace]', "
+                                "new_str='[replacement]') to apply your changes directly. "
+                                "No text output allowed.]"
+                            )
+                    else:
+                        self._session.add_injection(
+                            "[SYSTEM: You are in EDIT MODE. "
+                            "You MUST respond with a tool call. Text answers are forbidden. "
+                            "Call a tool immediately.]"
+                        )
+                    continue  # Re-loop. No history pollution.
+
+                # Chat mode or repair_failed: existing logic unchanged.
                 outcome = self._handle_no_calls(
                     text, repair_failed, reprompt_count, effective_mode, active_tools
                 )
@@ -228,6 +314,20 @@ class AgentCore:
                 role="tool",
                 content="\n\n---\n\n".join(tool_results),
             ))
+
+            # Auto-complete: edit followed by successful bash with no pending work → done.
+            if self._had_substantive_success and (
+                self._session.plan_state is None or self._session.plan_state.is_complete
+            ) and not self._session.pending_injections:
+                _log = self._session.action_log
+                _last_ran = _log and _log[-1].startswith("[RAN]")
+                _had_edit = any(
+                    e.startswith("[EDITED]") or e.startswith("[CREATED]")
+                    for e in _log[-6:]
+                )
+                if _last_ran and _had_edit:
+                    self._console.print("[dim]✓ Edit verified — task complete.[/dim]")
+                    break
 
             # Per-turn read counter: inject a hard warning when the same file is read
             # more than once in a single turn (catches non-consecutive re-read loops).
@@ -290,11 +390,13 @@ class AgentCore:
             parts.append(f"\n\n## Already done this session\n{log}")
         if self._session.chat_indexed and self._session.mode != "chat":
             parts.append(
-                "\n\n## Context Inheritance Active\n"
-                "The codebase summary above was built by Chat mode and is authoritative. "
-                "Do NOT call read_file to re-explore the project. "
-                "Only call read_file to confirm the CURRENT STATE of a specific file "
-                "immediately before making changes to it."
+                "\n\n## Context Inheritance — ACTIVE\n"
+                "Chat mode already indexed this project. The summary above shows each file's purpose.\n\n"
+                "EDITING WORKFLOW — follow this exactly:\n"
+                "1. call read_file(target_file) — get the EXACT current content\n"
+                "2. call edit_file(target_file, old_str='[exact lines]', new_str='[new lines]')\n\n"
+                "Do NOT read files for exploration — the summary covers that. "
+                "Only read the specific file you are about to edit."
             )
         return "".join(parts)
 
@@ -396,14 +498,44 @@ class AgentCore:
         mode: str,
         active_tools: dict[str, Tool],
     ) -> str:  # "continue" | "done"
+        # Chat mode: a text-only response IS the final answer.
+        # Check this first — chat never needs tool calls.
+        if mode == "chat" and text.strip() and not repair_failed:
+            return "done"
+
+        # Code-as-text: NEVER accept as done, regardless of reprompt_count.
+        # The caller (run_turn) tracks _code_as_text_count with its own hard cap.
+        if _CODE_AS_TEXT_RE.search(text) and mode != "chat":
+            last_read_path: str | None = None
+            for entry in reversed(self._session.action_log):
+                if entry.startswith("[READ] "):
+                    last_read_path = entry.split("[READ] ")[1].split(" (")[0]
+                    break
+
+            available = ", ".join(sorted(active_tools.keys()))
+            if last_read_path:
+                correction = (
+                    f"ERROR: Code block detected — FORBIDDEN.\n"
+                    f"You just read '{last_read_path}'. "
+                    f"Call edit_file('{last_read_path}', "
+                    f"old_str='[exact text to change]', new_str='[new text]') NOW.\n"
+                    "Do NOT output any text. Call the tool immediately."
+                )
+            else:
+                correction = (
+                    "ERROR: Code block detected — FORBIDDEN.\n"
+                    "Call read_file(target_file) then "
+                    "edit_file(target_file, old_str='[text to replace]', new_str='[new text]') "
+                    "or write_file(path, content='...') for new files.\n"
+                    f"Available tools: {available}"
+                )
+            self._session.add_message(RequestMessage(role="assistant", content=text))
+            self._session.add_message(RequestMessage(role="user", content=correction))
+            return "continue"
+
         if self._is_done(text) and not repair_failed:
             return "done"
         if reprompt_count >= _REPROMPT_MAX:
-            return "done"
-
-        # Chat mode: a text-only response IS the final answer.
-        # Never inject "you must use a tool" for chat — the model answered the question.
-        if mode == "chat" and text.strip() and not repair_failed:
             return "done"
 
         self._session.add_message(RequestMessage(role="assistant", content=text))
@@ -413,16 +545,6 @@ class AgentCore:
             self._session.add_message(RequestMessage(role="user", content=(
                 "You have a read_file tool. NEVER ask the user to provide file contents. "
                 f"Call read_file now. Available tools: {available}"
-            )))
-            return "continue"
-
-        if _CODE_AS_TEXT_RE.search(text):
-            available = ", ".join(sorted(active_tools.keys()))
-            self._session.add_message(RequestMessage(role="user", content=(
-                "WRONG APPROACH: Do NOT write code or file contents as text. "
-                "Call write_file (new files) or edit_file (existing files) to write changes "
-                "directly to the filesystem. Never output code blocks — only tool calls. "
-                f"Available tools: {available}"
             )))
             return "continue"
 
@@ -442,6 +564,63 @@ class AgentCore:
             f"Available tools: {available}"
         )))
         return "continue"
+
+    def _build_bridge_injection(self, text: str) -> None:
+        """Weak Model Bridge: extract code-as-text and inject a precision edit_file directive."""
+        code_pattern = re.compile(r"```[a-zA-Z]*\n(.*?)(?:```|$)", re.DOTALL)
+        matches = list(code_pattern.finditer(text))
+        if not matches:
+            return
+        extracted_code = max(matches, key=lambda m: len(m.group(1))).group(1).rstrip()
+        if len(extracted_code) < 20:
+            return
+
+        target_file: str | None = self._workflow_lock_path
+        if not target_file:
+            for entry in reversed(self._session.action_log):
+                if entry.startswith("[READ] "):
+                    target_file = entry.split("[READ] ")[1].split(" (")[0]
+                    break
+        if not target_file and self._session.edit_scope:
+            first = next(iter(self._session.edit_scope))
+            try:
+                target_file = str(first.relative_to(self._session.workspace))
+            except ValueError:
+                target_file = str(first)
+        if not target_file:
+            return
+
+        file_hint = ""
+        try:
+            target_path = (self._session.workspace / target_file).resolve()
+            cache_key = str(target_path.relative_to(self._session.workspace.resolve()))
+            raw = (
+                self._session.file_cache.get(cache_key)
+                or target_path.read_text(encoding="utf-8", errors="replace")
+            )
+            snippet = "\n".join(raw.splitlines()[:40])
+            file_hint = (
+                f"\n\nCurrent file content (first 40 lines of {target_file} for old_str reference):\n"
+                f"```\n{snippet}\n```"
+            )
+        except Exception:
+            pass
+
+        self._console.print(
+            "  [cyan]⟳ Bridge:[/cyan] [dim]extracted code from text, constructing edit_file call[/dim]"
+        )
+        self._session.add_injection(
+            f"[BRIDGE] Your code is correct. Apply it now with edit_file.\n\n"
+            f"Target file: {target_file}\n\n"
+            f"Your new_str (copy this exactly):\n"
+            f"```\n{extracted_code}\n```"
+            f"{file_hint}\n\n"
+            f"Call EXACTLY:\n"
+            f'edit_file("{target_file}", '
+            f'old_str="[copy the exact lines you are replacing from the file above]", '
+            f'new_str="[the code above]")\n\n'
+            "Do NOT output any text. Call edit_file NOW with old_str and new_str."
+        )
 
     def _format_tool_hint(self) -> str:
         available = ", ".join(sorted(self._tool_map.keys()))
@@ -477,6 +656,18 @@ class AgentCore:
             f"Call read_file('{path_arg}') first, then resubmit."
         )
 
+    def _check_workflow_lock(self, call: ParsedToolCall) -> str | None:
+        """After a read, force the very next call to edit/write that same file."""
+        if self._workflow_lock_path is None:
+            return None
+        locked = self._workflow_lock_path
+        if call.name in ("edit_file", "write_file") and call.arguments.get("path") == locked:
+            return None  # Correct sequence.
+        return (
+            f"WORKFLOW LOCK: You must call edit_file('{locked}') next — you just read it. "
+            f"Do not call {call.name} before editing '{locked}'."
+        )
+
     def _check_write_over_existing(self, call: ParsedToolCall) -> str | None:
         """Guard: write_file on an existing file must use edit_file instead."""
         if call.name != "write_file":
@@ -490,7 +681,7 @@ class AgentCore:
         return (
             f"WRONG TOOL: '{path_arg}' already exists. "
             "write_file would erase all existing content. "
-            "Use edit_file with a unified diff to make surgical changes. "
+            "Use edit_file with old_str/new_str to make surgical changes. "
             f"Re-read '{path_arg}' to confirm the current content, then call edit_file."
         )
 
@@ -521,6 +712,13 @@ class AgentCore:
 
             # Guard: circuit breaker
             if self._circuit_breaker.is_open(call.name, call.arguments):
+                # Deadlock prevention: if the CB fires on the locked path's edit, clear the lock.
+                if (
+                    self._workflow_lock_path is not None
+                    and call.name in ("edit_file", "write_file")
+                    and call.arguments.get("path") == self._workflow_lock_path
+                ):
+                    self._workflow_lock_path = None
                 injection = (
                     f"The approach of calling {call.name} with similar arguments has "
                     "failed three times. Please try a completely different approach."
@@ -531,6 +729,14 @@ class AgentCore:
                     "count": self._circuit_breaker.failure_count(call.name, call.arguments),
                 })
                 results.append(f"Tool: {call.name}\nResult: ERROR\n{injection}")
+                continue
+
+            # Guard: WorkflowLock — after a read, next call must edit that file
+            lock_err = self._check_workflow_lock(call)
+            if lock_err:
+                self._session.add_injection(lock_err)
+                self._decision_logger.log("intervention", {"archetype": "workflow_lock", "tool": call.name})
+                results.append(f"Tool: {call.name}\nResult: ERROR\n{lock_err}")
                 continue
 
             # Guard: read-before-write
@@ -606,6 +812,23 @@ class AgentCore:
                     results.append(f"Tool: {call.name}\nResult: ERROR\nOut-of-scope write rejected.")
                     continue
 
+            # Cache intercept: serve read_file from session.file_cache (no disk I/O)
+            if call.name == "read_file" and path_arg and self._session.file_cache:
+                try:
+                    _res = (self._session.workspace / path_arg).resolve()
+                    _ckey = str(_res.relative_to(self._session.workspace.resolve()))
+                except ValueError:
+                    _ckey = None
+                if _ckey and _ckey in self._session.file_cache:
+                    _cached = self._session.file_cache[_ckey]
+                    self._session.record_read(_res)
+                    self._session.record_action("read_file", call.arguments, _cached)
+                    self._workflow_lock_path = path_arg
+                    self._circuit_breaker.record_success(call.name, call.arguments)
+                    self._console.print(f"  [green]✓[/green] [dim][cache] {path_arg}[/dim]")
+                    results.append(f"Tool: {call.name}\nResult: OK\n{_cached}")
+                    continue
+
             # Track reads (for read-before-write guard on future calls)
             if call.name == "read_file" and path_arg:
                 self._session.record_read((self._session.workspace / path_arg).resolve())
@@ -643,6 +866,11 @@ class AgentCore:
 
             if result.success:
                 self._circuit_breaker.record_success(call.name, call.arguments)
+                # WorkflowLock transitions: arm on read, disarm on successful edit/write
+                if call.name == "read_file" and path_arg:
+                    self._workflow_lock_path = path_arg
+                elif call.name in ("edit_file", "write_file") and path_arg == self._workflow_lock_path:
+                    self._workflow_lock_path = None
                 _res = {
                     "write_file": f"Written: {path_arg}",
                     "read_file": f"Read: {path_arg} ({(result.output or '').count(chr(10)) + 1} lines)",
@@ -677,10 +905,32 @@ class AgentCore:
     def _inject_failure_guidance(self, call: ParsedToolCall, result: ToolResult) -> None:
         if call.name == "edit_file":
             failed_path = call.arguments.get("path", "?")
-            self._session.add_injection(
-                f"EDIT FAILED — re-read '{failed_path}' to see its EXACT current state, "
-                "then resubmit edit_file with a corrected diff."
-            )
+            target = (self._session.workspace / failed_path).resolve()
+            try:
+                current_content = target.read_text(encoding="utf-8", errors="replace")
+                # Mark as freshly read so the retry edit_file passes _check_premature_action
+                self._session.record_read(target)
+                lines = current_content.splitlines()
+                line_count = len(lines)
+                shown = _safe(
+                    current_content if line_count <= 100
+                    else "\n".join(lines[:100]) + f"\n... ({line_count - 100} more lines) ..."
+                )
+                self._session.add_injection(
+                    f"EDIT FAILED for '{failed_path}'.\n"
+                    f"Error: {result.error}\n\n"
+                    f"The file has {line_count} line(s). EXACT current content:\n"
+                    f"```\n{shown}\n```\n\n"
+                    "On your NEXT call, use old_str/new_str instead of a diff:\n"
+                    f'edit_file("{failed_path}", '
+                    'old_str="[exact text from the file above]", '
+                    'new_str="[what to replace it with]")'
+                )
+            except OSError:
+                self._session.add_injection(
+                    f"EDIT FAILED for '{failed_path}': {result.error or 'unknown error'}. "
+                    f"Call read_file('{failed_path}') then resubmit edit_file with a corrected diff."
+                )
         elif call.name == "bash" and "appears to be an interactive program" in (result.error or ""):
             self._session.add_injection(
                 "The program is interactive and cannot be run automatically. "

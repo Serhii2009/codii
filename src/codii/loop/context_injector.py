@@ -69,5 +69,6 @@ class ContextInjector:
             lines.append(ps.render())
 
         lines.append(_DIV)
-        lines.append("→ Call your next tool now, or output Done. when finished.")
+        lines.append("⛔ FORBIDDEN: Writing code in text (``` blocks). Use write_file / edit_file instead.")
+        lines.append("→ Call your next tool now. Do NOT output code blocks.")
         return "\n".join(lines)

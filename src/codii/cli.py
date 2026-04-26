@@ -31,6 +31,9 @@ def _build_adapter(backend_cfg: dict[str, Any]) -> Any:
             return VllmAdapter(endpoint=endpoint, model=model, api_key=api_key)
         case "lmstudio":
             return LMStudioAdapter(endpoint=endpoint, model=model, api_key=api_key)
+        case "openrouter":
+            from codii.connection.openrouter import OpenRouterAdapter
+            return OpenRouterAdapter(model=model, api_key=api_key)
         case _:
             return GenericOpenAIAdapter(endpoint=endpoint, model=model, api_key=api_key)
 
@@ -201,6 +204,60 @@ def _cmd_connect(args: argparse.Namespace) -> None:
     asyncio.run(_cmd_connect_async(args.url))
 
 
+async def _openrouter_setup_async() -> dict[str, Any]:
+    """Two-step setup UI: model name → masked API key → connectivity check → save."""
+    from codii.display.terminal import ask_text, ask_password, print_success
+    from codii.config import save_config, load_config
+    from rich.console import Console
+
+    console = Console()
+    console.print("\n[bold cyan]❯ OpenRouter Setup[/bold cyan]")
+    console.print("[dim]Connect Codii to a cloud model hosted on openrouter.ai[/dim]\n")
+
+    # Step 1: model name
+    console.print("[bold]Step 1 of 2[/bold]  Model name")
+    console.print("[dim]Example: google/gemma-3-27b-it  |  Browse models: openrouter.ai/models[/dim]")
+    model = ""
+    while not model:
+        model = await ask_text("Model name")
+        if not model:
+            console.print("[yellow]  Model name cannot be empty.[/yellow]")
+    console.print()
+
+    # Step 2: API key (masked)
+    console.print("[bold]Step 2 of 2[/bold]  API key")
+    console.print("[dim]Stored in ~/.codii/config.toml — never displayed after this step.[/dim]")
+    api_key = ""
+    while not api_key:
+        api_key = await ask_password("OpenRouter API key")
+        if not api_key:
+            console.print("[yellow]  API key cannot be empty.[/yellow]")
+    console.print()
+
+    # Connectivity check
+    console.print("[dim]Verifying connection to openrouter.ai...[/dim]")
+    from codii.connection.openrouter import OpenRouterAdapter
+    adapter = OpenRouterAdapter(model=model, api_key=api_key)
+    ok = await adapter.health_check()
+    if ok:
+        print_success("Successfully connected to OpenRouter.")
+    else:
+        console.print(
+            "[yellow]⚠  Could not reach openrouter.ai — check your network. Proceeding anyway.[/yellow]"
+        )
+
+    backend_cfg: dict[str, Any] = {
+        "type": "openrouter",
+        "endpoint": "https://openrouter.ai/api",
+        "model": model,
+        "api_key": api_key,
+    }
+    config = load_config()
+    config["backend"] = backend_cfg
+    save_config(config)
+    return backend_cfg
+
+
 async def _first_run_setup_async() -> dict[str, Any] | None:
     """Detect local backends, ask user to configure one. Returns backend_cfg or None."""
     from codii.connection.ollama import OllamaAdapter, DEFAULT_ENDPOINT as OLLAMA_DEFAULT
@@ -226,6 +283,7 @@ async def _first_run_setup_async() -> dict[str, Any] | None:
     options = [label for label, _, _ in detected] + [
         "vLLM (enter endpoint URL)",
         "Custom OpenAI-compatible endpoint",
+        "OpenRouter (cloud models — enter API key)",
         "Colab tunnel URL (use 'codii connect <url>')",
     ]
 
@@ -236,6 +294,8 @@ async def _first_run_setup_async() -> dict[str, Any] | None:
     elif options[idx].startswith("vLLM"):
         btype = "vllm"
         endpoint = await ask_text("vLLM endpoint URL", default="http://localhost:8000")
+    elif options[idx].startswith("OpenRouter"):
+        return await _openrouter_setup_async()
     elif options[idx].startswith("Colab"):
         console.print(
             "\n[dim]For Colab tunnels, use:[/dim] [cyan]codii connect <url>[/cyan]\n"
@@ -279,6 +339,11 @@ def _cmd_default(args: argparse.Namespace) -> None:
       - First run → setup → probe
       - Configured → start agentic session (Phase 2) or show probe result
     """
+    # Re-configuration shortcut: codii --backend openrouter
+    if getattr(args, "backend", None) == "openrouter":
+        asyncio.run(_openrouter_setup_async())
+        # Config is now saved; fall through so probe + session start normally
+
     from codii.config import load_config, get_active_backend
     from codii.fingerprint.store import find_fingerprint_for_backend
     from codii.display.terminal import print_codii_mark, print_error
@@ -398,6 +463,12 @@ def main() -> None:
 
     # Global --auto flag for autonomous mode (no confirmation prompts)
     parser.add_argument("--auto", action="store_true", help="Run in autonomous mode (skip confirmation prompts)")
+    # Global --backend flag for reconfiguration (e.g., codii --backend openrouter)
+    parser.add_argument(
+        "--backend",
+        metavar="TYPE",
+        help="Force backend reconfiguration (e.g., openrouter)",
+    )
 
     args = parser.parse_args()
 
